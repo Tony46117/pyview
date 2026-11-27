@@ -1814,23 +1814,35 @@ export class Chart {
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
 
-    let x = geom.layout.plotLeft + 8;
+    const rowStart = geom.layout.plotLeft + 8;
+    const limit = geom.layout.plotRight - 6;
+    let x = rowStart;
     let y = geom.layout.candleRect.y + 14;
+    // Fields wrap onto a second line instead of running over the price axis,
+    // which is what a 390px-wide phone chart needs.
     const put = (text, fill = this.ui.base, gap = 8) => {
+      const width = ctx.measureText(text).width;
+      if (x > rowStart && x + width > limit) {
+        x = rowStart;
+        y += 14;
+      }
       ctx.fillStyle = fill;
       ctx.fillText(text, x, y);
-      x += ctx.measureText(text).width + gap;
+      x += width + gap;
     };
 
+    // A phone legend has no room for the exchange and date strip; dropping them
+    // keeps the row to two or three lines instead of five.
+    const narrow = geom.layout.usableWidth < 520;
     put(`${this.meta.symbol || ''} · ${this.meta.intervalLabel || this.meta.interval || ''}`, this.ui.strong, 6);
-    if (this.meta.exchange) {
+    if (!narrow && this.meta.exchange) {
       put(`· ${this.meta.exchange}`, this.ui.muted, 10);
     }
     const dateLabel =
       this.meta.interval === '1d' || this.meta.interval === '1wk' || this.meta.interval === '1mo'
         ? this.formatCached('dayYear', this.times[index])
         : this.formatCached('full', this.times[index]);
-    put(dateLabel, this.ui.base, 12);
+    if (!narrow) put(dateLabel, this.ui.base, 12);
     put(`O ${this.priceLabel(this.open[index])}`, this.ui.strong);
     put(`H ${this.priceLabel(this.high[index])}`, this.ui.strong);
     put(`L ${this.priceLabel(this.low[index])}`, this.ui.strong);

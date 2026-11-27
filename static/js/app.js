@@ -1601,19 +1601,27 @@ var Chart = class {
     ctx.font = "11px ui-sans-serif, system-ui, -apple-system, sans-serif";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    let x = geom.layout.plotLeft + 8;
+    const rowStart = geom.layout.plotLeft + 8;
+    const limit = geom.layout.plotRight - 6;
+    let x = rowStart;
     let y = geom.layout.candleRect.y + 14;
     const put = (text, fill = this.ui.base, gap = 8) => {
+      const width = ctx.measureText(text).width;
+      if (x > rowStart && x + width > limit) {
+        x = rowStart;
+        y += 14;
+      }
       ctx.fillStyle = fill;
       ctx.fillText(text, x, y);
-      x += ctx.measureText(text).width + gap;
+      x += width + gap;
     };
+    const narrow = geom.layout.usableWidth < 520;
     put(`${this.meta.symbol || ""} \xB7 ${this.meta.intervalLabel || this.meta.interval || ""}`, this.ui.strong, 6);
-    if (this.meta.exchange) {
+    if (!narrow && this.meta.exchange) {
       put(`\xB7 ${this.meta.exchange}`, this.ui.muted, 10);
     }
     const dateLabel = this.meta.interval === "1d" || this.meta.interval === "1wk" || this.meta.interval === "1mo" ? this.formatCached("dayYear", this.times[index]) : this.formatCached("full", this.times[index]);
-    put(dateLabel, this.ui.base, 12);
+    if (!narrow) put(dateLabel, this.ui.base, 12);
     put(`O ${this.priceLabel(this.open[index])}`, this.ui.strong);
     put(`H ${this.priceLabel(this.high[index])}`, this.ui.strong);
     put(`L ${this.priceLabel(this.low[index])}`, this.ui.strong);
@@ -1625,8 +1633,8 @@ var Chart = class {
     const hovered = this.legendHitAt(this.mouse.x, this.mouse.y);
     for (const indicator of this.indicators) {
       if (indicator.pane === "separate") continue;
-      const rowStart = geom.layout.plotLeft + 8;
-      let lx = rowStart;
+      const rowStart2 = geom.layout.plotLeft + 8;
+      let lx = rowStart2;
       if (indicator.name) {
         ctx.fillStyle = this.ui.strong;
         ctx.fillText(indicator.name, lx, legendY);
@@ -1644,13 +1652,13 @@ var Chart = class {
         lx += ctx.measureText(text).width + 12;
       }
       if (indicator.id) {
-        hits.push({ id: indicator.id, x: rowStart - 4, y: legendY - 8, w: Math.max(48, lx - rowStart), h: 15 });
+        hits.push({ id: indicator.id, x: rowStart2 - 4, y: legendY - 8, w: Math.max(48, lx - rowStart2), h: 15 });
         if (hovered && hovered.id === indicator.id) {
           ctx.strokeStyle = "#2962ff";
           ctx.lineWidth = 1;
           ctx.beginPath();
-          ctx.moveTo(rowStart, Math.round(legendY) + 5.5);
-          ctx.lineTo(Math.max(rowStart + 12, lx - 6), Math.round(legendY) + 5.5);
+          ctx.moveTo(rowStart2, Math.round(legendY) + 5.5);
+          ctx.lineTo(Math.max(rowStart2 + 12, lx - 6), Math.round(legendY) + 5.5);
           ctx.stroke();
         }
       }
@@ -1662,7 +1670,7 @@ var Chart = class {
       const digits = clamp(Number.isFinite(indicator.precision) ? indicator.precision : 2, 0, 8);
       let lx = rect.x + 8;
       const ly = rect.y + 11;
-      const rowStart = lx;
+      const rowStart2 = lx;
       if (indicator.name) {
         ctx.fillStyle = this.ui.strong;
         ctx.fillText(indicator.name, lx, ly);
@@ -1679,7 +1687,7 @@ var Chart = class {
         lx += ctx.measureText(text).width + 12;
       }
       if (indicator.id) {
-        hits.push({ id: indicator.id, x: rowStart - 4, y: ly - 8, w: Math.max(48, lx - rowStart), h: 15 });
+        hits.push({ id: indicator.id, x: rowStart2 - 4, y: ly - 8, w: Math.max(48, lx - rowStart2), h: 15 });
       }
     }
     this.legendHits = hits;
