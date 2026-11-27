@@ -2,7 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+    />
     <title>PyView — Charts</title>
     <link rel="stylesheet" href="/static/css/style.css" />
   </head>
@@ -46,19 +49,19 @@
 
         <button id="open-indicators" class="tool-button" type="button" title="Indicators, metrics and strategies">
           <svg class="tool-icon" viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 4-7 5 5" /><path d="M3 21h18" /></svg>
-          Indicators
+          <span class="btn-label">Indicators</span>
         </button>
         <button id="open-alert" class="tool-button" type="button" title="Create alert">
           <svg class="tool-icon" viewBox="0 0 24 24"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 8 3 8H3s3-1 3-8" /><path d="M10 21h4" /></svg>
-          Alert
+          <span class="btn-label">Alert</span>
         </button>
         <button id="replay-btn" class="tool-button" type="button" title="Bar replay">
           <svg class="tool-icon" viewBox="0 0 24 24"><path d="M4 5l10 7-10 7z" /><path d="M18 5v14" /></svg>
-          Replay
+          <span class="btn-label">Replay</span>
         </button>
         <button id="open-factory" class="tool-button factory-button" type="button" title="Factory — globe, ticker and upcoming news">
           <svg class="tool-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c3 3.5 3 14 0 18M12 3c-3 3.5-3 14 0 18" /></svg>
-          Factory
+          <span class="btn-label">Factory</span>
         </button>
 
         <div class="tv-separator"></div>
@@ -112,6 +115,16 @@
           </button>
           <button class="tool" data-tool="measure" type="button" title="Measure price &amp; time">
             <svg viewBox="0 0 24 24"><path d="M4 19L19 4M4 13v6h6M19 11V5h-6" /></svg>
+          </button>
+          <div class="tool-sep"></div>
+          <button class="tool" data-tool="longpos" type="button" title="Long position">
+            <svg viewBox="0 0 24 24"><path d="M3 20h18" /><rect x="7" y="8" width="10" height="6" /><path d="M12 8V4M9.5 6.5L12 4l2.5 2.5" /></svg>
+          </button>
+          <button class="tool" data-tool="shortpos" type="button" title="Short position">
+            <svg viewBox="0 0 24 24"><path d="M3 4h18" /><rect x="7" y="10" width="10" height="6" /><path d="M12 16v4M9.5 17.5L12 20l2.5-2.5" /></svg>
+          </button>
+          <button class="tool" data-tool="frvp" type="button" title="Fixed range volume profile">
+            <svg viewBox="0 0 24 24"><path d="M4 5v14" /><rect x="6" y="6" width="9" height="3" /><rect x="6" y="11" width="13" height="3" /><rect x="6" y="16" width="6" height="3" /></svg>
           </button>
           <div class="tool-sep"></div>
           <button class="tool" data-tool="eraser" type="button" title="Erase a drawing">
@@ -407,6 +420,26 @@
           </div>
           <div id="search-results" class="tv-search-results"></div>
           <div class="tv-search-footer">Type a ticker and press Enter · Esc to close</div>
+        </div>
+      </div>
+
+      <div id="indicator-modal" class="tv-overlay" hidden>
+        <div class="tv-modal indicator-modal" role="dialog" aria-label="Indicator settings">
+          <div class="tv-modal-head">
+            <h3 id="indicator-modal-title">Indicator</h3>
+            <button id="close-indicator-modal" class="icon-btn" type="button" title="Close">×</button>
+          </div>
+          <div class="tv-modal-body">
+            <div id="indicator-modal-body" class="indicator-modal-body"></div>
+            <div class="tv-modal-actions indicator-modal-actions">
+              <label class="check"
+                ><input type="checkbox" id="indicator-modal-visible" /> Show on chart</label
+              >
+              <span class="spacer"></span>
+              <button id="indicator-modal-remove" class="btn small" type="button">Remove</button>
+              <button id="indicator-modal-done" class="btn primary small" type="button">Done</button>
+            </div>
+          </div>
         </div>
       </div>
 

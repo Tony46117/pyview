@@ -63,6 +63,29 @@ translate.
   right of the price, so the newest candle is not glued to the axis. It defaults
   to 10 bars, is saved with the workspace, and is preserved while panning,
   zooming and streaming new bars.
+- **Phone:** one finger pans, two fingers pinch the chart (horizontal spread
+  zooms time, vertical spread zooms price, both anchored on the pinch centre).
+  The page itself never zooms — the viewport locks scale, the canvas owns
+  `touch-action` and the page cannot scroll or bounce — so the chart is the only
+  thing that responds to a gesture. The right panel is a full-screen drawer on a
+  phone and starts closed, so the chart gets the whole screen.
+- **Indicator settings:** tap or click an indicator name in the chart legend to
+  open its settings dialog with every `input.*` the script declares; changes
+  redraw immediately and are saved with the workspace. The legend row is
+  underlined on hover, as in TradingView.
+
+### Drawing tools
+
+Beyond trend line, horizontal line, rectangle, Fibonacci and measure:
+
+- **Long / Short position** — click the entry, drag to the stop. The stop and a
+  2R target are drawn as red/green zones with price, percent and R:R tags, and
+  the box extends to the right edge of the chart.
+- **Fixed Range Volume Profile** — drag a time range; volume is binned over the
+  prices that range traded (each bar's volume spread across its high-low), with
+  a point-of-control line and the 70% value area (VAH/VAL).
+
+All prices on the axis, badges, legend and tools use five decimal places.
 
 ### Rendering
 
@@ -70,7 +93,15 @@ Both canvases repaint only what changed: crosshair movement touches the overlay
 layer, while data changes repaint the base layer inside one animation frame.
 Gridlines, volume columns and colour conversions are batched/memoised per frame
 instead of issuing one draw call (or one hex parse) per element. A full base
-frame of a 190-bar chart measures ~0.6 ms median in headless Chrome.
+frame of a 190-bar chart measures ~0.2 ms median (0.7 ms p95) in headless Chrome
+with two studies loaded.
+
+Candles are snapped to whole pixels: each bar has one integer column, the body
+uses an odd width so it always has a true centre pixel, and the wick is stroked
+on that same column — the body and wick can no longer drift a pixel apart on
+fractional positions. Below 1.5 px per bar the body is dropped and the bar is
+drawn as a single high-low column, which is what keeps a zoomed-out chart
+symmetric instead of looking like every candle has lost its lower wick.
 
 ## Indicators
 

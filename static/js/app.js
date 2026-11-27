@@ -21,7 +21,17 @@ var COLORS = {
 var MIN_BARS = 12;
 var MAX_PANES = 4;
 var FIB_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
-var DRAW_TOOLS = /* @__PURE__ */ new Set(["trendline", "hline", "rect", "fib", "measure", "eraser"]);
+var DRAW_TOOLS = /* @__PURE__ */ new Set([
+  "trendline",
+  "hline",
+  "rect",
+  "fib",
+  "measure",
+  "longpos",
+  "shortpos",
+  "frvp",
+  "eraser"
+]);
 var clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 var alphaCache = /* @__PURE__ */ new Map();
 function withAlpha(hex, alpha) {
@@ -128,6 +138,11 @@ var Chart = class {
     this.axisDrag = null;
     this.lastPrice = null;
     this.mouse = { x: null, y: null, inside: false };
+    this.pointers = /* @__PURE__ */ new Map();
+    this.pinch = null;
+    this.legendHits = [];
+    this.onLegendClick = null;
+    this.profileCache = /* @__PURE__ */ new WeakMap();
     this.width = 10;
     this.height = 10;
     this.count = 0;
@@ -692,10 +707,13 @@ var Chart = class {
       ctx.lineTo(x, paneBottom);
     }
     ctx.stroke();
+    const lastValue2 = Number.isFinite(this.lastPrice) ? this.lastPrice : this.count ? this.close[this.count - 1] : null;
+    const lastY = Number.isFinite(lastValue2) ? toY(lastValue2) : null;
     ctx.fillStyle = this.ui.base;
     for (let price = first; price <= extent.max; price += step) {
       const y = Math.round(toY(price)) + 0.5;
       if (y < layout.candleRect.y - 1 || y > layout.candleRect.y + layout.candleRect.h + 1) continue;
+      if (lastY != null && Math.abs(y - lastY) < 13) continue;
       ctx.fillText(format.format(price), this.width - 8, y);
     }
   }
@@ -788,31 +806,40 @@ var Chart = class {
       ctx.restore();
       return;
     }
-    const bodyWidth = Math.max(1, Math.floor(geom.barWidth * 0.66));
+    const bodyWidth = Math.max(1, Math.round((geom.barWidth * 0.7 - 1) / 2) * 2 + 1);
+    const columns = geom.barWidth < 1.5;
     const wicks = { up: [], down: [] };
     const bodies = { up: [], down: [] };
     for (let i = start; i < end; i++) {
       const up = source.close[i] >= source.open[i];
       const side = up ? "up" : "down";
-      const x = geom.xOf(i);
+      const column = Math.round(geom.xOf(i));
+      const highY = geom.toY(source.high[i]);
+      const lowY = geom.toY(source.low[i]);
+      if (columns) {
+        wicks[side].push(column + 0.5, highY, lowY);
+        continue;
+      }
       const openY = geom.toY(source.open[i]);
       const closeY = geom.toY(source.close[i]);
+      const left = column - Math.floor((bodyWidth - 1) / 2);
       const top = Math.round(Math.min(openY, closeY));
       const height = Math.max(1, Math.round(Math.abs(closeY - openY)));
-      bodies[side].push(Math.round(x - bodyWidth / 2), top, bodyWidth, height);
-      if (wickVisible) wicks[side].push(x, geom.toY(source.high[i]), geom.toY(source.low[i]));
+      bodies[side].push(left, top, bodyWidth, height);
+      if (wickVisible) {
+        wicks[side].push(left + Math.floor((bodyWidth - 1) / 2) + 0.5, highY, lowY);
+      }
     }
-    if (wickVisible) {
+    if (wickVisible || columns) {
       for (const side of ["up", "down"]) {
         const list = wicks[side];
         if (!list.length) continue;
-        ctx.strokeStyle = side === "up" ? upWick : downWick;
+        ctx.strokeStyle = columns ? side === "up" ? upBody : downBody : side === "up" ? upWick : downWick;
         ctx.lineWidth = 1;
         ctx.beginPath();
         for (let i = 0; i < list.length; i += 3) {
-          const x = Math.round(list[i]) + 0.5;
-          ctx.moveTo(x, list[i + 1]);
-          ctx.lineTo(x, list[i + 2]);
+          ctx.moveTo(list[i], list[i + 1]);
+          ctx.lineTo(list[i], list[i + 2]);
         }
         ctx.stroke();
       }
@@ -1266,6 +1293,125 @@ var Chart = class {
       }
       return;
     }
+    if (drawing.type === "longpos" || drawing.type === "shortpos") {
+      const long = drawing.type === "longpos";
+      const entry = drawing.p1.price;
+      const stop = p2.price;
+      const risk = Math.abs(entry - stop);
+      if (!(risk > 1e-12)) return;
+      const target = long ? entry + risk * 2 : entry - risk * 2;
+      const left2 = Math.min(x1, x2);
+      const right2 = Math.max(left2 + 8, geom.layout.plotRight);
+      const entryY = toY(entry);
+      const stopY = toY(stop);
+      const targetY = toY(target);
+      const rewardTop = Math.min(entryY, targetY);
+      const rewardBottom = Math.max(entryY, targetY);
+      const riskTop = Math.min(entryY, stopY);
+      const riskBottom = Math.max(entryY, stopY);
+      ctx.save();
+      ctx.fillStyle = "rgba(38, 166, 154, 0.16)";
+      ctx.fillRect(left2, rewardTop, right2 - left2, Math.max(1, rewardBottom - rewardTop));
+      ctx.fillStyle = "rgba(239, 83, 80, 0.16)";
+      ctx.fillRect(left2, riskTop, right2 - left2, Math.max(1, riskBottom - riskTop));
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1;
+      const flat = (y, colour2) => {
+        ctx.strokeStyle = colour2;
+        ctx.beginPath();
+        ctx.moveTo(left2, Math.round(y) + 0.5);
+        ctx.lineTo(right2, Math.round(y) + 0.5);
+        ctx.stroke();
+      };
+      flat(targetY, "#26a69a");
+      flat(stopY, "#ef5350");
+      ctx.setLineDash([]);
+      flat(entryY, "#d7dce7");
+      ctx.font = "10px ui-sans-serif, system-ui, -apple-system, sans-serif";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      const percentOf = (value) => `${((value - entry) / entry * 100).toFixed(2)}%`;
+      for (const [name, value, tone] of [
+        ["Target", target, "#26a69a"],
+        ["Entry", entry, "#d7dce7"],
+        ["Stop", stop, "#ef5350"]
+      ]) {
+        const y = toY(value);
+        const text = `${name} ${this.priceLabel(value)} (${percentOf(value)})`;
+        const width = Math.min(geom.layout.plotRight - geom.layout.plotLeft - 6, ctx.measureText(text).width + 10);
+        const tagX = Math.max(geom.layout.plotLeft + 2, geom.layout.plotRight - width);
+        ctx.fillStyle = "rgba(19, 23, 34, 0.9)";
+        ctx.fillRect(tagX, y - 8, width, 16);
+        ctx.fillStyle = tone;
+        ctx.fillText(text, tagX + 5, y);
+      }
+      const caption = `${long ? "Long" : "Short"} position \xB7 1 : ${(Math.abs(target - entry) / risk).toFixed(1)}`;
+      const captionWidth = Math.min(
+        geom.layout.plotRight - geom.layout.plotLeft - 6,
+        ctx.measureText(caption).width + 12
+      );
+      const captionY = Math.max(geom.layout.candleRect.y + 18, Math.min(rewardTop, riskTop) - 12);
+      ctx.fillStyle = "rgba(19, 23, 34, 0.9)";
+      ctx.textAlign = "left";
+      ctx.fillRect(left2, captionY - 9, captionWidth, 16);
+      ctx.fillStyle = long ? "#26a69a" : "#ef5350";
+      ctx.fillText(caption, left2 + 6, captionY);
+      ctx.restore();
+      return;
+    }
+    if (drawing.type === "frvp") {
+      const profile = this.volumeProfile(drawing);
+      if (!profile) return;
+      const left2 = Math.min(x1, x2);
+      const right2 = Math.max(x1, x2);
+      const width = Math.max(24, right2 - left2);
+      const rect = geom.layout.candleRect;
+      ctx.save();
+      ctx.fillStyle = "rgba(41, 98, 255, 0.07)";
+      ctx.fillRect(left2, rect.y, width, rect.h);
+      const binHeight = Math.max(1, rect.h / profile.bins);
+      for (let b = 0; b < profile.bins; b++) {
+        const total = profile.totals[b];
+        if (!total) continue;
+        const y = toY(profile.min + (b + 1) * profile.step);
+        const barWidth = total / profile.peak * width * 0.92;
+        ctx.fillStyle = b === profile.poc ? "rgba(240, 185, 11, 0.8)" : "rgba(76, 154, 255, 0.42)";
+        ctx.fillRect(right2 - barWidth, y, barWidth, Math.max(1, binHeight - 0.6));
+      }
+      ctx.font = "10px ui-sans-serif, system-ui, -apple-system, sans-serif";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      for (const [label, value, tone] of [
+        ["VAH", profile.vah, "#8b93a7"],
+        ["VAL", profile.val, "#8b93a7"],
+        ["POC", profile.pocPrice, "#f0b90b"]
+      ]) {
+        const y = toY(value);
+        ctx.strokeStyle = tone;
+        ctx.setLineDash(label === "POC" ? [] : [3, 3]);
+        ctx.lineWidth = label === "POC" ? 1.4 : 1;
+        ctx.beginPath();
+        ctx.moveTo(left2, Math.round(y) + 0.5);
+        ctx.lineTo(right2, Math.round(y) + 0.5);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const text = `${label} ${this.priceLabel(value)}`;
+        const textWidth = Math.min(
+          geom.layout.plotRight - geom.layout.plotLeft - 6,
+          ctx.measureText(text).width + 8
+        );
+        const tagX = Math.max(
+          geom.layout.plotLeft + 2,
+          Math.min(left2, geom.layout.plotRight - textWidth)
+        );
+        ctx.fillStyle = "rgba(19, 23, 34, 0.88)";
+        ctx.fillRect(tagX, y - 8, textWidth, 16);
+        ctx.fillStyle = tone;
+        ctx.fillText(text, tagX + textWidth - 4, y);
+      }
+      ctx.restore();
+      return;
+    }
     const left = Math.min(x1, x2);
     const right = Math.max(x1, x2);
     const top = Math.min(y1, y2);
@@ -1296,6 +1442,69 @@ var Chart = class {
         ctx.fillText(`${ratio.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}  ${this.priceLabel(price)}`, right - 4, y - 7);
       }
     }
+  }
+  /** Volume-at-price histogram for a Fixed Range Volume Profile drawing. */
+  volumeProfile(drawing) {
+    if (!this.count) return null;
+    const other = drawing.p2 || drawing.p1;
+    const first = Math.round(Math.min(drawing.p1.index, other.index));
+    const last2 = Math.round(Math.max(drawing.p1.index, other.index));
+    const from = clamp(first, 0, this.count - 1);
+    const to = clamp(last2, 0, this.count - 1);
+    if (to - from < 1) return null;
+    const key = `${from}|${to}|${this.count}`;
+    const cached = this.profileCache.get(drawing);
+    if (cached && cached.key === key) return cached.profile;
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = from; i <= to; i++) {
+      if (this.low[i] < min) min = this.low[i];
+      if (this.high[i] > max) max = this.high[i];
+    }
+    if (!(max > min)) return null;
+    const bins = 24;
+    const step = (max - min) / bins;
+    const totals = new Array(bins).fill(0);
+    for (let i = from; i <= to; i++) {
+      const volume = this.volume[i] || 0;
+      if (!(volume > 0)) continue;
+      const lowBin = clamp(Math.floor((this.low[i] - min) / step), 0, bins - 1);
+      const highBin = clamp(Math.floor((this.high[i] - min) / step), 0, bins - 1);
+      const share = volume / (highBin - lowBin + 1);
+      for (let b = lowBin; b <= highBin; b++) totals[b] += share;
+    }
+    const peak = Math.max(...totals);
+    if (!(peak > 0)) return null;
+    const poc = totals.indexOf(peak);
+    const total = totals.reduce((sum, value) => sum + value, 0);
+    let low = poc;
+    let high = poc;
+    let covered = totals[poc];
+    while (covered < total * 0.7 && (low > 0 || high < bins - 1)) {
+      const below = low > 0 ? totals[low - 1] : -1;
+      const above = high < bins - 1 ? totals[high + 1] : -1;
+      if (above >= below) {
+        high += 1;
+        covered += Math.max(above, 0);
+      } else {
+        low -= 1;
+        covered += Math.max(below, 0);
+      }
+    }
+    const profile = {
+      min,
+      max,
+      step,
+      bins,
+      totals,
+      peak,
+      poc,
+      pocPrice: min + (poc + 0.5) * step,
+      vah: min + (high + 1) * step,
+      val: min + low * step
+    };
+    this.profileCache.set(drawing, { key, profile });
+    return profile;
   }
   axisTag(ctx, geom, y, text, colour) {
     ctx.font = "10px ui-sans-serif, system-ui, -apple-system, sans-serif";
@@ -1382,6 +1591,7 @@ var Chart = class {
     return clamp(Math.floor(geom.offset + ratio * geom.count), geom.start, geom.end - 1);
   }
   drawLegend(ctx, geom) {
+    this.legendHits = [];
     const index = this.mouse.inside && this.mouse.y < geom.layout.candleRect.y + geom.layout.candleRect.h ? this.hoverIndex(geom) : geom.end - 1;
     if (index < 0) return;
     const previous = index > 0 ? this.close[index - 1] : this.close[index];
@@ -1411,9 +1621,17 @@ var Chart = class {
     const sign = change2 >= 0 ? "+" : "";
     put(`${sign}${this.priceLabel(change2)} (${sign}${percent.toFixed(2)}%)`, colour, 12);
     let legendY = y + 16;
+    const hits = [];
+    const hovered = this.legendHitAt(this.mouse.x, this.mouse.y);
     for (const indicator of this.indicators) {
       if (indicator.pane === "separate") continue;
-      let lx = geom.layout.plotLeft + 8;
+      const rowStart = geom.layout.plotLeft + 8;
+      let lx = rowStart;
+      if (indicator.name) {
+        ctx.fillStyle = this.ui.strong;
+        ctx.fillText(indicator.name, lx, legendY);
+        lx += ctx.measureText(indicator.name).width + 10;
+      }
       for (const plot of indicator.plots) {
         if (plot.type === "histogram") continue;
         const value = plot.values[index];
@@ -1425,6 +1643,17 @@ var Chart = class {
         ctx.fillText(text, lx, legendY);
         lx += ctx.measureText(text).width + 12;
       }
+      if (indicator.id) {
+        hits.push({ id: indicator.id, x: rowStart - 4, y: legendY - 8, w: Math.max(48, lx - rowStart), h: 15 });
+        if (hovered && hovered.id === indicator.id) {
+          ctx.strokeStyle = "#2962ff";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(rowStart, Math.round(legendY) + 5.5);
+          ctx.lineTo(Math.max(rowStart + 12, lx - 6), Math.round(legendY) + 5.5);
+          ctx.stroke();
+        }
+      }
       legendY += 15;
     }
     for (let p = 0; p < geom.layout.separate.length; p++) {
@@ -1433,6 +1662,12 @@ var Chart = class {
       const digits = clamp(Number.isFinite(indicator.precision) ? indicator.precision : 2, 0, 8);
       let lx = rect.x + 8;
       const ly = rect.y + 11;
+      const rowStart = lx;
+      if (indicator.name) {
+        ctx.fillStyle = this.ui.strong;
+        ctx.fillText(indicator.name, lx, ly);
+        lx += ctx.measureText(indicator.name).width + 10;
+      }
       for (const plot of indicator.plots) {
         const value = plot.values[index];
         const text = value == null ? "\u2014" : this.priceLabel(value, digits);
@@ -1443,7 +1678,18 @@ var Chart = class {
         ctx.fillText(text, lx, ly);
         lx += ctx.measureText(text).width + 12;
       }
+      if (indicator.id) {
+        hits.push({ id: indicator.id, x: rowStart - 4, y: ly - 8, w: Math.max(48, lx - rowStart), h: 15 });
+      }
     }
+    this.legendHits = hits;
+  }
+  legendHitAt(x, y) {
+    if (x == null || y == null || !this.legendHits.length) return null;
+    for (const hit of this.legendHits) {
+      if (x >= hit.x && x <= hit.x + hit.w && y >= hit.y && y <= hit.y + hit.h) return hit;
+    }
+    return null;
   }
   drawCrosshair(ctx, geom) {
     if (!this.mouse.inside || this.mouse.x == null || this.mouse.y == null) return;
@@ -1544,9 +1790,19 @@ var Chart = class {
     const geom = this.geom;
     if (!geom) return;
     const point = this.mousePoint(event);
-    try {
-      this.canvas.setPointerCapture?.(event.pointerId);
-    } catch {
+    if (event.pointerType === "touch") {
+      event.preventDefault();
+      this.pointers.set(event.pointerId, point);
+      if (this.pointers.size === 2) {
+        this.beginPinch();
+        return;
+      }
+      if (this.pointers.size > 2) return;
+    } else {
+      try {
+        this.canvas.setPointerCapture?.(event.pointerId);
+      } catch {
+      }
     }
     const { layout } = geom;
     if (point.x > layout.plotRight) {
@@ -1590,6 +1846,11 @@ var Chart = class {
       this.invalidateOverlay();
       return;
     }
+    const legend = this.legendHitAt(point.x, point.y);
+    if (legend) {
+      this.onLegendClick?.(legend.id);
+      return;
+    }
     const hit = this.hitTestDrawing(point.x, point.y);
     this.selectedId = hit ? hit.id : null;
     if (hit) {
@@ -1612,6 +1873,14 @@ var Chart = class {
   }
   onPointerMove(event) {
     const point = this.mousePoint(event);
+    if (event.pointerType === "touch") {
+      if (this.pointers.has(event.pointerId)) this.pointers.set(event.pointerId, point);
+      if (this.pinch) {
+        event.preventDefault();
+        this.updatePinch();
+        return;
+      }
+    }
     this.mouse.x = point.x;
     this.mouse.y = point.y;
     this.mouse.inside = point.x >= 0 && point.y >= 0 && point.x <= this.width && point.y <= this.height;
@@ -1654,11 +1923,17 @@ var Chart = class {
     }
     if (geom) {
       const overAxis = point.x > geom.layout.plotRight && point.y >= geom.layout.candleRect.y && point.y <= geom.layout.candleRect.y + geom.layout.candleRect.h;
-      this.canvas.style.cursor = overAxis ? "ns-resize" : this.tool === "cursor" ? "crosshair" : "copy";
+      this.canvas.style.cursor = this.legendHitAt(point.x, point.y) ? "pointer" : overAxis ? "ns-resize" : this.tool === "cursor" ? "crosshair" : "copy";
     }
     this.invalidateOverlay();
   }
   onPointerUp(event) {
+    if (this.pointers.delete(event.pointerId) && this.pointers.size < 2) {
+      this.pinch = null;
+      this.panning = null;
+      this.canvas.style.cursor = this.tool === "cursor" ? "crosshair" : "copy";
+      return;
+    }
     try {
       if (this.canvas.hasPointerCapture?.(event.pointerId)) {
         this.canvas.releasePointerCapture(event.pointerId);
@@ -1678,6 +1953,55 @@ var Chart = class {
       this.panning = null;
       this.canvas.style.cursor = this.tool === "cursor" ? "crosshair" : "copy";
     }
+  }
+  /** Start a two-finger pinch: horizontal spread zooms time, vertical spread
+   *  zooms the price scale, both anchored on the pinch centre. */
+  beginPinch() {
+    const points = [...this.pointers.values()];
+    if (points.length < 2) return;
+    const geom = this.geom;
+    this.panning = null;
+    this.axisDrag = null;
+    this.pendingDrawing = null;
+    const [a, b] = points;
+    const centre = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const { offset, count } = this.visible();
+    const scale2 = this.manualScale || (geom ? geom.extent : null);
+    const ratio = geom ? clamp((centre.x - geom.layout.plotLeft) / Math.max(1, geom.layout.usableWidth), 0, 1) : 0.5;
+    const priceRatio = geom ? clamp((centre.y - geom.layout.candleRect.y) / Math.max(1, geom.layout.candleRect.h), 0, 1) : 0.5;
+    this.pinch = {
+      startDx: Math.max(1, Math.abs(a.x - b.x)),
+      startDy: Math.max(1, Math.abs(a.y - b.y)),
+      startCount: count,
+      anchor: offset + ratio * count,
+      ratio,
+      startScale: scale2 ? { min: scale2.min, max: scale2.max } : null,
+      priceRatio,
+      priceAnchor: scale2 ? scale2.max - priceRatio * (scale2.max - scale2.min) : null
+    };
+  }
+  updatePinch() {
+    const points = [...this.pointers.values()];
+    if (points.length < 2 || !this.pinch) return;
+    const [a, b] = points;
+    const dx = Math.max(1, Math.abs(a.x - b.x));
+    const dy = Math.max(1, Math.abs(a.y - b.y));
+    const pinch = this.pinch;
+    const total = this.count;
+    if (total) {
+      const nextCount = clamp(pinch.startCount * (pinch.startDx / dx), MIN_BARS, total);
+      this.view.count = nextCount;
+      this.view.offset = this.clampOffset(pinch.anchor - pinch.ratio * nextCount, nextCount);
+    }
+    if (pinch.startScale && Number.isFinite(pinch.priceAnchor)) {
+      const range = pinch.startScale.max - pinch.startScale.min;
+      const nextRange = Math.max(range * (pinch.startDy / dy), Math.abs(range) * 1e-4, 1e-9);
+      this.manualScale = {
+        min: pinch.priceAnchor - (1 - pinch.priceRatio) * nextRange,
+        max: pinch.priceAnchor + pinch.priceRatio * nextRange
+      };
+    }
+    this.invalidate();
   }
   onWheel(event) {
     const geom = this.geom;
@@ -5440,6 +5764,7 @@ function addIndicator(definition) {
 function removeIndicator(id) {
   state.active = state.active.filter((item) => item.id !== id);
   state.expanded.delete(id);
+  if (indicatorModalId === id) closeIndicatorSettings();
   saveWorkspace();
   recomputeIndicators();
   renderLibrary();
@@ -5461,6 +5786,87 @@ function setIndicatorInput(id, label, value, type = "number") {
   else definition.inputs[label] = Number(value);
   saveWorkspace();
   recomputeIndicators();
+}
+var indicatorModalId = null;
+function indicatorInputSchema(id) {
+  const result = state.results.find((item) => item.id === id);
+  if (result?.ok && result.inputs?.length) return result.inputs;
+  const definition = state.active.find((item) => item.id === id);
+  if (!definition || !state.candles.length) return [];
+  const probe = runIndicator(
+    { ...definition, allowEmpty: true },
+    candleColumns(state.candles),
+    definition.inputs || {},
+    { meta: state.dataMeta || {}, precision: chart.precision }
+  );
+  return probe.ok ? probe.inputs : [];
+}
+function renderIndicatorModal() {
+  const body = $("indicator-modal-body");
+  body.innerHTML = "";
+  const definition = state.active.find((item) => item.id === indicatorModalId);
+  if (!definition) return;
+  $("indicator-modal-title").textContent = definition.name;
+  const schema = indicatorInputSchema(definition.id);
+  if (!schema.length) {
+    const note = document.createElement("p");
+    note.className = "panel-note";
+    note.textContent = "This indicator has no editable inputs.";
+    body.appendChild(note);
+    return;
+  }
+  const grid = document.createElement("div");
+  grid.className = "indicator-modal-grid";
+  for (const field of schema) {
+    const row = document.createElement("label");
+    row.className = "indicator-modal-field";
+    const caption = document.createElement("span");
+    caption.textContent = field.label;
+    const stored = definition.inputs?.[field.label];
+    if (field.type === "bool") {
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = Boolean(stored ?? field.default);
+      input.addEventListener("change", () => {
+        setIndicatorInput(definition.id, field.label, input.checked, "bool");
+        renderIndicatorModal();
+      });
+      row.classList.add("switch-row");
+      row.append(caption, input);
+    } else {
+      const input = document.createElement("input");
+      input.type = field.type === "string" ? "text" : "number";
+      if (input.type === "number") input.step = "any";
+      input.value = stored ?? field.default ?? "";
+      const commit = () => {
+        setIndicatorInput(definition.id, field.label, input.value, field.type);
+        renderIndicatorModal();
+      };
+      input.addEventListener("change", commit);
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") commit();
+      });
+      row.append(caption, input);
+    }
+    grid.appendChild(row);
+  }
+  body.appendChild(grid);
+  const hint = document.createElement("p");
+  hint.className = "panel-note";
+  hint.textContent = "Changes apply to the chart immediately and are saved with the workspace.";
+  body.appendChild(hint);
+}
+function openIndicatorSettings(id) {
+  const definition = state.active.find((item) => item.id === id);
+  if (!definition) return;
+  indicatorModalId = id;
+  $("indicator-modal-visible").checked = !definition.hidden;
+  renderIndicatorModal();
+  $("indicator-modal").hidden = false;
+}
+function closeIndicatorSettings() {
+  indicatorModalId = null;
+  $("indicator-modal").hidden = true;
 }
 function renderActiveList() {
   const list = $("active-list");
@@ -6436,6 +6842,9 @@ function openPanel(tab) {
   if (tab) selectTab(tab);
 }
 function setupPanel() {
+  if (window.matchMedia("(max-width: 720px)").matches) {
+    document.body.classList.remove("panel-open");
+  }
   $("toggle-panel").addEventListener("click", () => {
     document.body.classList.toggle("panel-open");
   });
@@ -6452,6 +6861,23 @@ function setupPanel() {
   $("create-alert").addEventListener("click", createAlert);
   $("alert-modal").addEventListener("mousedown", (event) => {
     if (event.target === $("alert-modal")) closeAlertModal();
+  });
+  $("close-indicator-modal").addEventListener("click", closeIndicatorSettings);
+  $("indicator-modal-done").addEventListener("click", closeIndicatorSettings);
+  $("indicator-modal-remove").addEventListener("click", () => {
+    const id = indicatorModalId;
+    closeIndicatorSettings();
+    if (id) removeIndicator(id);
+  });
+  $("indicator-modal-visible").addEventListener("change", (event) => {
+    const definition = state.active.find((item) => item.id === indicatorModalId);
+    if (!definition) return;
+    definition.hidden = !event.target.checked;
+    saveWorkspace();
+    recomputeIndicators();
+  });
+  $("indicator-modal").addEventListener("mousedown", (event) => {
+    if (event.target === $("indicator-modal")) closeIndicatorSettings();
   });
   $("interval-btn").addEventListener("click", (event) => {
     event.stopPropagation();
@@ -6636,12 +7062,15 @@ function setupChartCallbacks() {
     updateHistoryButtons();
   };
   chart.onToolChange = (tool) => setActiveToolButton(tool);
+  chart.onLegendClick = (id) => openIndicatorSettings(id);
 }
 async function boot() {
   globalThis.__pyview = {
     chart,
     state,
     listBuiltins: () => BUILTIN_INDICATORS.map((entry) => ({ id: entry.id, name: entry.name, pane: entry.pane })),
+    visible: () => chart.visible(),
+    legendHits: () => chart.legendHits.map((hit) => ({ ...hit })),
     runBuiltin: (id) => {
       const definition = BUILTIN_INDICATORS.find((entry) => entry.id === id);
       if (!definition) return { ok: false, error: "unknown indicator: " + id };

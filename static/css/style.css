@@ -2782,3 +2782,180 @@ body {
   .factory-globe-wrap { flex: 0 0 52%; }
   .factory-side { flex: 1 1 auto; min-width: 0; border-left: 0; border-top: 1px solid #232836; }
 }
+
+/* ---------- indicator settings dialog (opened from the chart legend) ---------- */
+
+.indicator-modal {
+  width: min(440px, 92vw);
+}
+
+.indicator-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 6px 16px 16px;
+}
+
+.indicator-modal-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.indicator-modal-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 128px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.indicator-modal-field.switch-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.indicator-modal-field input[type='number'],
+.indicator-modal-field input[type='text'] {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #10141d;
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.indicator-modal-field input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.indicator-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.indicator-modal-actions .spacer {
+  flex: 1 1 auto;
+}
+
+/* ---------- phones: keep the page still and let pinch live on the chart ---------- */
+
+html,
+body {
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (max-width: 720px) {
+  .app {
+    height: 100dvh;
+  }
+
+  /* Phone chrome: keep the symbol, interval, Indicators, Factory and settings
+     and drop the rest so nothing overflows or overlaps the symbol name. */
+  .brand,
+  #open-alert,
+  #replay-btn,
+  #open-charttype,
+  #charttype-btn,
+  #undo-btn,
+  #redo-btn {
+    display: none;
+  }
+
+  /* Lift the floating zoom pill clear of the time axis on small screens. */
+  .chart-nav {
+    bottom: 30px;
+  }
+
+  .topbar {
+    gap: 4px;
+    padding: 0 6px;
+    height: 46px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .topbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .brand {
+    min-width: 0;
+  }
+
+  .tv-separator,
+  #undo-btn,
+  #redo-btn,
+  #quick-search,
+  #snapshot,
+  #fullscreen {
+    display: none;
+  }
+
+  .symbol-button {
+    flex: 0 0 auto;
+    min-width: 0;
+    max-width: 122px;
+    padding: 0 6px;
+  }
+
+  .symbol-main {
+    display: block;
+    max-width: 96px;
+    overflow: hidden;
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .symbol-doc,
+  .symbol-sub {
+    display: none;
+  }
+
+  .tool-button {
+    flex: 0 0 auto;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  /* Icons only on a phone: the labels are what pushes the bar off screen. */
+  .tool-button .btn-label {
+    display: none;
+  }
+
+  .panel {
+    width: 100vw;
+    max-width: 100vw;
+  }
+
+  .draw-tools {
+    left: 2px;
+    top: 4px;
+    gap: 1px;
+    padding: 2px;
+  }
+
+  .tool {
+    width: 24px;
+    height: 24px;
+  }
+
+  .tool svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .indicator-modal-field {
+    grid-template-columns: minmax(0, 1fr) 104px;
+  }
+}

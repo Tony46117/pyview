@@ -1157,6 +1157,7 @@ function addIndicator(definition) {
 function removeIndicator(id) {
   state.active = state.active.filter((item) => item.id !== id);
   state.expanded.delete(id);
+  if (indicatorModalId === id) closeIndicatorSettings();
   saveWorkspace();
   recomputeIndicators();
   renderLibrary();
@@ -1180,6 +1181,96 @@ function setIndicatorInput(id, label, value, type = 'number') {
   else definition.inputs[label] = Number(value);
   saveWorkspace();
   recomputeIndicators();
+}
+
+/* ---------------------------------------------------- indicator settings */
+
+// Clicking an indicator in the chart legend opens this dialog, mirroring the
+// TradingView "Settings" panel for a single study.
+let indicatorModalId = null;
+
+function indicatorInputSchema(id) {
+  const result = state.results.find((item) => item.id === id);
+  if (result?.ok && result.inputs?.length) return result.inputs;
+  const definition = state.active.find((item) => item.id === id);
+  if (!definition || !state.candles.length) return [];
+  const probe = runIndicator(
+    { ...definition, allowEmpty: true },
+    candleColumns(state.candles),
+    definition.inputs || {},
+    { meta: state.dataMeta || {}, precision: chart.precision },
+  );
+  return probe.ok ? probe.inputs : [];
+}
+
+function renderIndicatorModal() {
+  const body = $('indicator-modal-body');
+  body.innerHTML = '';
+  const definition = state.active.find((item) => item.id === indicatorModalId);
+  if (!definition) return;
+  $('indicator-modal-title').textContent = definition.name;
+  const schema = indicatorInputSchema(definition.id);
+  if (!schema.length) {
+    const note = document.createElement('p');
+    note.className = 'panel-note';
+    note.textContent = 'This indicator has no editable inputs.';
+    body.appendChild(note);
+    return;
+  }
+  const grid = document.createElement('div');
+  grid.className = 'indicator-modal-grid';
+  for (const field of schema) {
+    const row = document.createElement('label');
+    row.className = 'indicator-modal-field';
+    const caption = document.createElement('span');
+    caption.textContent = field.label;
+    const stored = definition.inputs?.[field.label];
+    if (field.type === 'bool') {
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = Boolean(stored ?? field.default);
+      input.addEventListener('change', () => {
+        setIndicatorInput(definition.id, field.label, input.checked, 'bool');
+        renderIndicatorModal();
+      });
+      row.classList.add('switch-row');
+      row.append(caption, input);
+    } else {
+      const input = document.createElement('input');
+      input.type = field.type === 'string' ? 'text' : 'number';
+      if (input.type === 'number') input.step = 'any';
+      input.value = stored ?? field.default ?? '';
+      const commit = () => {
+        setIndicatorInput(definition.id, field.label, input.value, field.type);
+        renderIndicatorModal();
+      };
+      input.addEventListener('change', commit);
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') commit();
+      });
+      row.append(caption, input);
+    }
+    grid.appendChild(row);
+  }
+  body.appendChild(grid);
+  const hint = document.createElement('p');
+  hint.className = 'panel-note';
+  hint.textContent = 'Changes apply to the chart immediately and are saved with the workspace.';
+  body.appendChild(hint);
+}
+
+function openIndicatorSettings(id) {
+  const definition = state.active.find((item) => item.id === id);
+  if (!definition) return;
+  indicatorModalId = id;
+  $('indicator-modal-visible').checked = !definition.hidden;
+  renderIndicatorModal();
+  $('indicator-modal').hidden = false;
+}
+
+function closeIndicatorSettings() {
+  indicatorModalId = null;
+  $('indicator-modal').hidden = true;
 }
 
 function renderActiveList() {
@@ -2312,6 +2403,11 @@ function openPanel(tab) {
 }
 
 function setupPanel() {
+  // On a phone the right panel is a drawer: start with the chart full screen
+  // and let the panel slide over it only when it is asked for.
+  if (window.matchMedia('(max-width: 720px)').matches) {
+    document.body.classList.remove('panel-open');
+  }
   $('toggle-panel').addEventListener('click', () => {
     document.body.classList.toggle('panel-open');
   });
@@ -2328,6 +2424,24 @@ function setupPanel() {
   $('create-alert').addEventListener('click', createAlert);
   $('alert-modal').addEventListener('mousedown', (event) => {
     if (event.target === $('alert-modal')) closeAlertModal();
+  });
+
+  $('close-indicator-modal').addEventListener('click', closeIndicatorSettings);
+  $('indicator-modal-done').addEventListener('click', closeIndicatorSettings);
+  $('indicator-modal-remove').addEventListener('click', () => {
+    const id = indicatorModalId;
+    closeIndicatorSettings();
+    if (id) removeIndicator(id);
+  });
+  $('indicator-modal-visible').addEventListener('change', (event) => {
+    const definition = state.active.find((item) => item.id === indicatorModalId);
+    if (!definition) return;
+    definition.hidden = !event.target.checked;
+    saveWorkspace();
+    recomputeIndicators();
+  });
+  $('indicator-modal').addEventListener('mousedown', (event) => {
+    if (event.target === $('indicator-modal')) closeIndicatorSettings();
   });
 
   $('interval-btn').addEventListener('click', (event) => {
@@ -2527,6 +2641,7 @@ function setupChartCallbacks() {
     updateHistoryButtons();
   };
   chart.onToolChange = (tool) => setActiveToolButton(tool);
+  chart.onLegendClick = (id) => openIndicatorSettings(id);
 }
 
 async function boot() {
@@ -2537,6 +2652,8 @@ async function boot() {
     state,
     listBuiltins: () =>
       BUILTIN_INDICATORS.map((entry) => ({ id: entry.id, name: entry.name, pane: entry.pane })),
+    visible: () => chart.visible(),
+    legendHits: () => chart.legendHits.map((hit) => ({ ...hit })),
     runBuiltin: (id: string) => {
       const definition = BUILTIN_INDICATORS.find((entry) => entry.id === id);
       if (!definition) return { ok: false, error: 'unknown indicator: ' + id };
