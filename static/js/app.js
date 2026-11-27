@@ -32,6 +32,13 @@ var DRAW_TOOLS = /* @__PURE__ */ new Set([
   "frvp",
   "eraser"
 ]);
+var POSITION_DEFAULTS = {
+  accountSize: 1e4,
+  riskPercent: 1,
+  lotSize: 1,
+  leverage: 1,
+  qtyPrecision: 2
+};
 var clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 var alphaCache = /* @__PURE__ */ new Map();
 function withAlpha(hex, alpha) {
@@ -136,10 +143,12 @@ var Chart = class {
     this.panning = null;
     this.manualScale = null;
     this.axisDrag = null;
+    this.timeDrag = null;
     this.lastPrice = null;
     this.mouse = { x: null, y: null, inside: false };
     this.pointers = /* @__PURE__ */ new Map();
     this.pinch = null;
+    this.momentum = null;
     this.legendHits = [];
     this.onLegendClick = null;
     this.profileCache = /* @__PURE__ */ new WeakMap();
@@ -158,6 +167,7 @@ var Chart = class {
     this.onRenderStats = null;
     this.onDrawingsChange = null;
     this.onToolChange = null;
+    this.onDrawingClick = null;
     this.raf = typeof requestAnimationFrame === "function" ? (callback) => requestAnimationFrame(callback) : (callback) => setTimeout(callback, 16);
     this.bindEvents();
     if (typeof ResizeObserver !== "undefined" && baseCanvas.parentElement) {
@@ -318,6 +328,14 @@ var Chart = class {
     if (!this.selectedId) return;
     this.drawings = this.drawings.filter((item) => item.id !== this.selectedId);
     this.selectedId = null;
+    this.emitDrawings();
+    this.invalidate();
+  }
+  removeDrawing(id) {
+    const before = this.drawings.length;
+    this.drawings = this.drawings.filter((item) => item.id !== id);
+    if (this.drawings.length === before) return;
+    if (this.selectedId === id) this.selectedId = null;
     this.emitDrawings();
     this.invalidate();
   }
@@ -709,11 +727,13 @@ var Chart = class {
     ctx.stroke();
     const lastValue2 = Number.isFinite(this.lastPrice) ? this.lastPrice : this.count ? this.close[this.count - 1] : null;
     const lastY = Number.isFinite(lastValue2) ? toY(lastValue2) : null;
+    const drawingTags = this.positionTagYs(geom);
     ctx.fillStyle = this.ui.base;
     for (let price = first; price <= extent.max; price += step) {
       const y = Math.round(toY(price)) + 0.5;
       if (y < layout.candleRect.y - 1 || y > layout.candleRect.y + layout.candleRect.h + 1) continue;
       if (lastY != null && Math.abs(y - lastY) < 13) continue;
+      if (drawingTags.some((tagY) => Math.abs(tagY - y) < 11)) continue;
       ctx.fillText(format.format(price), this.width - 8, y);
     }
   }
@@ -1231,6 +1251,45 @@ var Chart = class {
       this.drawDrawing(ctx, drawing, geom, drawing.id === this.selectedId);
     }
     ctx.restore();
+    this.drawDrawingScaleTags(ctx, geom);
+  }
+  /** Y positions that a position tool will paint a scale tag on. */
+  positionTagYs(geom) {
+    const ys = [];
+    for (const drawing of this.drawings) {
+      if (drawing.type !== "longpos" && drawing.type !== "shortpos") continue;
+      const levels = this.positionLevels(drawing);
+      if (!levels) continue;
+      for (const value of [levels.entry, levels.target, levels.stop]) {
+        const y = geom.toY(value);
+        if (Number.isFinite(y)) ys.push(y);
+      }
+    }
+    return ys;
+  }
+  drawDrawingScaleTags(ctx, geom) {
+    const { layout } = geom;
+    const lastY = Number.isFinite(this.lastPrice) ? geom.toY(this.lastPrice) : null;
+    for (const drawing of this.drawings) {
+      if (drawing.type !== "longpos" && drawing.type !== "shortpos") continue;
+      const levels = this.positionLevels(drawing);
+      if (!levels) continue;
+      const placed = [];
+      for (const [value, colour, key] of [
+        [levels.entry, this.ui.strong, "entry"],
+        [levels.target, this.options.upColor, "target"],
+        [levels.stop, this.options.downColor, "stop"]
+      ]) {
+        const y = geom.toY(value);
+        if (!Number.isFinite(y) || y < layout.candleRect.y || y > layout.candleRect.y + layout.candleRect.h) {
+          continue;
+        }
+        if (lastY != null && Math.abs(lastY - y) < 14) continue;
+        if (placed.some((other) => Math.abs(other - y) < 13)) continue;
+        placed.push(y);
+        this.axisTag(ctx, geom, y, this.priceLabel(value), colour);
+      }
+    }
   }
   drawDrawing(ctx, drawing, geom, selected) {
     const { xOf, toY } = geom;
@@ -1294,25 +1353,24 @@ var Chart = class {
       return;
     }
     if (drawing.type === "longpos" || drawing.type === "shortpos") {
-      const long = drawing.type === "longpos";
-      const entry = drawing.p1.price;
-      const stop = p2.price;
-      const risk = Math.abs(entry - stop);
-      if (!(risk > 1e-12)) return;
-      const target = long ? entry + risk * 2 : entry - risk * 2;
+      const metrics = this.positionMetrics(drawing);
+      if (!metrics) return;
+      const { levels, long, qty, rr, pnl, pnlAt, settings } = metrics;
+      const entryY = toY(levels.entry);
+      const stopY = toY(levels.stop);
+      const targetY = toY(levels.target);
       const left2 = Math.min(x1, x2);
-      const right2 = Math.max(left2 + 8, geom.layout.plotRight);
-      const entryY = toY(entry);
-      const stopY = toY(stop);
-      const targetY = toY(target);
+      const right2 = geom.layout.plotRight;
       const rewardTop = Math.min(entryY, targetY);
       const rewardBottom = Math.max(entryY, targetY);
       const riskTop = Math.min(entryY, stopY);
       const riskBottom = Math.max(entryY, stopY);
+      const up = this.options.upColor;
+      const down = this.options.downColor;
       ctx.save();
-      ctx.fillStyle = "rgba(38, 166, 154, 0.16)";
+      ctx.fillStyle = withAlpha(up, 0.16);
       ctx.fillRect(left2, rewardTop, right2 - left2, Math.max(1, rewardBottom - rewardTop));
-      ctx.fillStyle = "rgba(239, 83, 80, 0.16)";
+      ctx.fillStyle = withAlpha(down, 0.16);
       ctx.fillRect(left2, riskTop, right2 - left2, Math.max(1, riskBottom - riskTop));
       ctx.setLineDash([5, 4]);
       ctx.lineWidth = 1;
@@ -1323,39 +1381,65 @@ var Chart = class {
         ctx.lineTo(right2, Math.round(y) + 0.5);
         ctx.stroke();
       };
-      flat(targetY, "#26a69a");
-      flat(stopY, "#ef5350");
+      flat(targetY, up);
+      flat(stopY, down);
       ctx.setLineDash([]);
-      flat(entryY, "#d7dce7");
+      flat(entryY, this.ui.strong);
       ctx.font = "10px ui-sans-serif, system-ui, -apple-system, sans-serif";
-      ctx.textAlign = "right";
+      ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      const percentOf = (value) => `${((value - entry) / entry * 100).toFixed(2)}%`;
-      for (const [name, value, tone] of [
-        ["Target", target, "#26a69a"],
-        ["Entry", entry, "#d7dce7"],
-        ["Stop", stop, "#ef5350"]
+      const percentOf = (value) => `${((value - levels.entry) / levels.entry * 100).toFixed(2)}%`;
+      const money = (value) => numberFormat(2).format(Math.abs(value));
+      const available = geom.layout.plotRight - geom.layout.plotLeft - 12;
+      for (const [name, value, colour2] of [
+        ["Target", levels.target, up],
+        ["Stop", levels.stop, down]
       ]) {
         const y = toY(value);
-        const text = `${name} ${this.priceLabel(value)} (${percentOf(value)})`;
-        const width = Math.min(geom.layout.plotRight - geom.layout.plotLeft - 6, ctx.measureText(text).width + 10);
-        const tagX = Math.max(geom.layout.plotLeft + 2, geom.layout.plotRight - width);
+        const gain = pnlAt(value);
+        const full = `${name} ${this.priceLabel(value)} (${percentOf(value)}) ${gain >= 0 ? "+" : "-"}${money(gain)}`;
+        let text = full;
+        if (ctx.measureText(text).width > available) text = `${name} ${this.priceLabel(value)} (${percentOf(value)})`;
+        if (ctx.measureText(text).width > available) text = `${name} ${this.priceLabel(value)}`;
+        const width = Math.min(available + 4, ctx.measureText(text).width + 10);
+        const tagX = Math.max(geom.layout.plotLeft + 2, right2 - width);
         ctx.fillStyle = "rgba(19, 23, 34, 0.9)";
         ctx.fillRect(tagX, y - 8, width, 16);
-        ctx.fillStyle = tone;
+        ctx.fillStyle = colour2;
         ctx.fillText(text, tagX + 5, y);
       }
-      const caption = `${long ? "Long" : "Short"} position \xB7 1 : ${(Math.abs(target - entry) / risk).toFixed(1)}`;
-      const captionWidth = Math.min(
-        geom.layout.plotRight - geom.layout.plotLeft - 6,
-        ctx.measureText(caption).width + 12
-      );
-      const captionY = Math.max(geom.layout.candleRect.y + 18, Math.min(rewardTop, riskTop) - 12);
-      ctx.fillStyle = "rgba(19, 23, 34, 0.9)";
+      const qtyDigits = clamp(Math.round(Number(settings.qtyPrecision) || 0), 0, 6);
+      const qtyText = numberFormat(qtyDigits).format(qty);
+      const caption = `${long ? "Long" : "Short"} \xB7 Qty ${qtyText} \xB7 1:${rr.toFixed(2)}`;
+      const live = pnl >= 0 ? up : down;
+      const liveText = `${pnl >= 0 ? "+" : "-"}${money(pnl)} (${percentOf(Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry)})`;
       ctx.textAlign = "left";
-      ctx.fillRect(left2, captionY - 9, captionWidth, 16);
-      ctx.fillStyle = long ? "#26a69a" : "#ef5350";
-      ctx.fillText(caption, left2 + 6, captionY);
+      const boxTop = Math.min(rewardTop, riskTop);
+      const captionY = boxTop + 18;
+      const plotWidth = geom.layout.plotRight - geom.layout.plotLeft - 6;
+      for (const [text, colour2, dy] of [
+        [caption, this.ui.strong, 0],
+        [liveText, live, 15]
+      ]) {
+        let shown = text;
+        if (ctx.measureText(shown).width > plotWidth) {
+          shown = shown.split(" \xB7 ")[0];
+        }
+        const width = Math.min(plotWidth, ctx.measureText(shown).width + 12);
+        const tagX = clamp(left2, geom.layout.plotLeft + 2, geom.layout.plotRight - width - 2);
+        ctx.fillStyle = "rgba(19, 23, 34, 0.88)";
+        ctx.fillRect(tagX, captionY + dy - 9, width, 15);
+        ctx.fillStyle = colour2;
+        ctx.fillText(shown, tagX + 6, captionY + dy);
+      }
+      if (selected) {
+        ctx.fillStyle = this.ui.strong;
+        for (const value of [levels.target, levels.entry, levels.stop]) {
+          ctx.beginPath();
+          ctx.arc(left2, toY(value), 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
       ctx.restore();
       return;
     }
@@ -1539,6 +1623,11 @@ var Chart = class {
         if (Math.abs(y - y1) <= 5) return drawing;
       } else if (drawing.type === "trendline" || drawing.type === "measure") {
         if (distanceToSegment(x, y, x1, y1, x2, y2) <= 6) return drawing;
+      } else if (drawing.type === "longpos" || drawing.type === "shortpos") {
+        const levels = this.positionLevels(drawing);
+        const top = levels ? Math.min(geom.toY(levels.target), geom.toY(levels.stop)) : Math.min(y1, y2);
+        const bottom = levels ? Math.max(geom.toY(levels.target), geom.toY(levels.stop)) : Math.max(y1, y2);
+        if (x >= x1 - 6 && x <= geom.layout.plotRight && y >= top - 4 && y <= bottom + 4) return drawing;
       } else {
         const left = Math.min(x1, x2) - 4;
         const right = Math.max(x1, x2) + 4;
@@ -1556,9 +1645,21 @@ var Chart = class {
     const point = drawing.p2 || drawing.p1;
     const geom = this.geom;
     const visible = geom && Math.abs(geom.xOf(point.index) - geom.xOf(drawing.p1.index)) > 3 ? true : Math.abs((point.price - drawing.p1.price) / (drawing.p1.price || 1)) > 1e-6;
-    if (!visible) {
+    const position = drawing.type === "longpos" || drawing.type === "shortpos";
+    if (!visible && !position) {
       this.invalidateOverlay();
       return;
+    }
+    if (position) {
+      const long = drawing.type === "longpos";
+      const entry = drawing.p1.price;
+      const dragged = long ? entry - point.price : point.price - entry;
+      const span = geom ? geom.extent.max - geom.extent.min : 0;
+      const risk = dragged > span * 0.015 ? dragged : Math.max(span * 0.08, Math.abs(entry) * 1e-5);
+      const stop = long ? entry - risk : entry + risk;
+      drawing.levels = { entry, stop, target: long ? entry + risk * 2 : entry - risk * 2 };
+      drawing.p2 = { index: drawing.p1.index, price: stop };
+      drawing.settings = { ...POSITION_DEFAULTS, ...drawing.settings || {} };
     }
     this.drawings.push(drawing);
     this.selectedId = drawing.id;
@@ -1573,6 +1674,106 @@ var Chart = class {
       p1: point,
       p2: { ...point }
     };
+  }
+  /* ---------------------------------------------------- position tools */
+  positionLevels(drawing) {
+    if (drawing.levels && Number.isFinite(drawing.levels.entry) && Number.isFinite(drawing.levels.stop)) {
+      return drawing.levels;
+    }
+    const entry = drawing.p1?.price;
+    const stop = drawing.p2?.price;
+    if (!Number.isFinite(entry) || !Number.isFinite(stop) || entry === stop) return null;
+    const long = drawing.type === "longpos";
+    const risk = Math.abs(entry - stop);
+    return { entry, stop, target: long ? entry + risk * 2 : entry - risk * 2 };
+  }
+  positionSettings(drawing) {
+    return { ...POSITION_DEFAULTS, ...drawing?.settings || {} };
+  }
+  positionMetrics(drawing) {
+    const levels = this.positionLevels(drawing);
+    if (!levels) return null;
+    const settings = this.positionSettings(drawing);
+    const long = drawing.type === "longpos";
+    const risk = Math.abs(levels.entry - levels.stop);
+    const riskMoney = Math.max(0, Number(settings.accountSize) || 0) * (Math.max(0, Number(settings.riskPercent) || 0) / 100);
+    const lot = Math.max(1e-12, Number(settings.lotSize) || 1);
+    const qty = risk > 0 ? Math.floor(riskMoney / risk / lot) * lot : 0;
+    const pnlAt = (price) => (long ? price - levels.entry : levels.entry - price) * qty;
+    const rr = risk > 0 ? Math.abs(levels.target - levels.entry) / risk : 0;
+    const mark = Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry;
+    return { levels, settings, long, qty, rr, pnlAt, pnl: pnlAt(mark), riskMoney };
+  }
+  getDrawing(id) {
+    return this.drawings.find((item) => item.id === id) || null;
+  }
+  /** Patch a drawing's levels and/or settings from the settings dialog. */
+  updateDrawing(id, patch = {}) {
+    const drawing = this.getDrawing(id);
+    if (!drawing) return;
+    const long = drawing.type === "longpos";
+    if (patch.settings) drawing.settings = { ...drawing.settings || {}, ...patch.settings };
+    if (patch.levels) {
+      const current = this.positionLevels(drawing) || { entry: 0, stop: 0, target: 0 };
+      const next = { ...current };
+      for (const key of ["entry", "stop", "target"]) {
+        const value = Number(patch.levels[key]);
+        if (Number.isFinite(value)) next[key] = value;
+      }
+      if (long) {
+        if (next.stop >= next.entry) next.stop = next.entry - Math.abs(next.entry - next.stop || next.entry * 1e-4);
+        if (next.target <= next.entry) next.target = next.entry + Math.abs(next.target - next.entry || next.entry * 2e-4);
+      } else {
+        if (next.stop <= next.entry) next.stop = next.entry + Math.abs(next.stop - next.entry || next.entry * 1e-4);
+        if (next.target >= next.entry) next.target = next.entry - Math.abs(next.entry - next.target || next.entry * 2e-4);
+      }
+      drawing.levels = next;
+      drawing.p1 = { ...drawing.p1, price: next.entry };
+      drawing.p2 = { ...drawing.p2 || drawing.p1, price: next.stop };
+    }
+    this.emitDrawings();
+    this.invalidate();
+  }
+  beginDrawingDrag(drawing, point) {
+    if (drawing.type !== "longpos" && drawing.type !== "shortpos") return null;
+    const geom = this.geom;
+    const levels = this.positionLevels(drawing);
+    if (!geom || !levels) return null;
+    const left = geom.xOf(drawing.p1.index);
+    if (point.x < left - 6 || point.x > geom.layout.plotRight) return null;
+    const near = (value) => Math.abs(geom.toY(value) - point.y) <= 7;
+    const handle = near(levels.target) ? "target" : near(levels.stop) ? "stop" : near(levels.entry) ? "entry" : "body";
+    return { drawingId: drawing.id, handle, originY: point.y, origin: { ...levels }, moved: false };
+  }
+  dragDrawing(point, geom) {
+    const drag = this.dragging;
+    const drawing = this.getDrawing(drag.drawingId);
+    const levels = this.positionLevels(drawing);
+    if (!drawing || !levels) {
+      this.dragging = null;
+      return;
+    }
+    const shift = geom.toPrice(point.y) - geom.toPrice(drag.originY);
+    if (Math.abs(point.y - drag.originY) > 2) drag.moved = true;
+    const next = { ...drag.origin };
+    if (drag.handle === "body") {
+      next.entry += shift;
+      next.target += shift;
+      next.stop += shift;
+    } else {
+      next[drag.handle] += shift;
+    }
+    if (drawing.type === "longpos") {
+      next.stop = Math.min(next.stop, next.entry - Math.abs(next.entry) * 1e-6);
+      next.target = Math.max(next.target, next.entry + Math.abs(next.entry) * 1e-6);
+    } else {
+      next.stop = Math.max(next.stop, next.entry + Math.abs(next.entry) * 1e-6);
+      next.target = Math.min(next.target, next.entry - Math.abs(next.entry) * 1e-6);
+    }
+    drawing.levels = next;
+    drawing.p1 = { ...drawing.p1, price: next.entry };
+    drawing.p2 = { ...drawing.p2 || drawing.p1, price: next.stop };
+    this.invalidate();
   }
   /* --------------------------------------------------------------- overlay */
   drawOverlay() {
@@ -1784,7 +1985,7 @@ var Chart = class {
       this.resetView();
     });
     this.canvas.addEventListener("pointerleave", () => {
-      if (this.panning || this.axisDrag || this.pendingDrawing) return;
+      if (this.panning || this.axisDrag || this.timeDrag || this.dragging || this.pendingDrawing) return;
       this.mouse.inside = false;
       this.invalidateOverlay();
     });
@@ -1798,6 +1999,7 @@ var Chart = class {
     const geom = this.geom;
     if (!geom) return;
     const point = this.mousePoint(event);
+    this.stopMomentum();
     if (event.pointerType === "touch") {
       event.preventDefault();
       this.pointers.set(event.pointerId, point);
@@ -1816,19 +2018,33 @@ var Chart = class {
     if (point.x > layout.plotRight) {
       if (point.y >= layout.candleRect.y && point.y <= layout.candleRect.y + layout.candleRect.h) {
         const extent = this.manualScale || geom.extent;
-        this.manualScale = { min: extent.min, max: extent.max };
         this.axisDrag = {
+          pointerId: event.pointerId,
           startY: point.y,
+          top: layout.candleRect.y,
           startMin: extent.min,
           startMax: extent.max,
-          height: Math.max(1, layout.candleRect.h)
+          anchor: geom.toPrice(point.y)
         };
         this.canvas.style.cursor = "ns-resize";
       }
       return;
     }
+    if (point.y > this.lastPaneBottom(layout)) {
+      if (point.x < layout.plotLeft) return;
+      const { offset, count } = this.visible();
+      const ratio = clamp((point.x - layout.plotLeft) / Math.max(1, layout.usableWidth), 0, 1);
+      this.timeDrag = {
+        pointerId: event.pointerId,
+        startX: point.x,
+        startCount: count,
+        anchor: offset + ratio * count
+      };
+      this.canvas.style.cursor = "ew-resize";
+      return;
+    }
     if (point.x < layout.plotLeft) return;
-    if (point.y < layout.padTop || point.y > this.lastPaneBottom(layout)) return;
+    if (point.y < layout.padTop) return;
     if (this.tool === "eraser") {
       const hit2 = this.hitTestDrawing(point.x, point.y);
       if (hit2) {
@@ -1862,22 +2078,72 @@ var Chart = class {
     const hit = this.hitTestDrawing(point.x, point.y);
     this.selectedId = hit ? hit.id : null;
     if (hit) {
+      this.dragging = this.beginDrawingDrag(hit, point);
       this.invalidate();
       return;
     }
+    this.beginPan(event.pointerId, point);
+  }
+  /** Start one-finger panning from a pointer position. */
+  beginPan(pointerId, point) {
+    const geom = this.geom;
+    if (!geom) return;
     const scale2 = this.manualScale || geom.extent;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
     this.panning = {
-      pointerId: event.pointerId,
+      pointerId,
       startX: point.x,
       startY: point.y,
+      lastX: point.x,
+      lastY: point.y,
+      lastT: now,
+      vx: 0,
+      vy: 0,
       startOffset: this.view.offset,
       startMin: scale2.min,
       startMax: scale2.max,
       count: this.view.count,
-      axisHeight: Math.max(1, layout.candleRect.h),
-      plotsWidth: Math.max(1, layout.usableWidth)
+      axisHeight: Math.max(1, geom.layout.candleRect.h),
+      plotsWidth: Math.max(1, geom.layout.usableWidth)
     };
     this.canvas.style.cursor = "grabbing";
+  }
+  /** Momentum (kinetic) scrolling after a fling, like TradingView's chart. */
+  startMomentum() {
+    const pan = this.panning;
+    if (!pan) return;
+    if (Math.hypot(pan.vx, pan.vy) < 0.12) return;
+    const momentum = { vx: pan.vx, vy: pan.vy };
+    this.momentum = momentum;
+    const step = () => {
+      if (this.momentum !== momentum) return;
+      const geom = this.geom;
+      const { count } = this.visible();
+      const width = geom ? Math.max(1, geom.layout.usableWidth) : pan.plotsWidth;
+      const height = geom ? Math.max(1, geom.layout.candleRect.h) : pan.axisHeight;
+      this.view.offset = this.clampOffset(
+        this.view.offset - momentum.vx * 16 / width * count,
+        count
+      );
+      const scale2 = this.manualScale || (geom ? geom.extent : null);
+      const dy = momentum.vy * 16;
+      if (scale2 && Math.abs(dy) > 0.2) {
+        const shift = dy / height * (scale2.max - scale2.min);
+        this.manualScale = { min: scale2.min + shift, max: scale2.max + shift };
+      }
+      this.invalidate();
+      momentum.vx *= 0.92;
+      momentum.vy *= 0.92;
+      if (Math.abs(momentum.vx) < 0.02 && Math.abs(momentum.vy) < 0.02) {
+        this.momentum = null;
+        return;
+      }
+      this.raf(step);
+    };
+    this.raf(step);
+  }
+  stopMomentum() {
+    this.momentum = null;
   }
   onPointerMove(event) {
     const point = this.mousePoint(event);
@@ -1894,16 +2160,36 @@ var Chart = class {
     this.mouse.inside = point.x >= 0 && point.y >= 0 && point.x <= this.width && point.y <= this.height;
     const geom = this.geom;
     if (this.axisDrag && geom) {
-      const dy = point.y - this.axisDrag.startY;
-      const range = this.axisDrag.startMax - this.axisDrag.startMin;
-      const centre = (this.axisDrag.startMin + this.axisDrag.startMax) / 2;
-      const factor = Math.exp(clamp(dy, -600, 600) * 45e-4);
+      const drag = this.axisDrag;
+      const dy = point.y - drag.startY;
+      const range = drag.startMax - drag.startMin;
+      const ratio = clamp((drag.startY - drag.top) / Math.max(1, geom.layout.candleRect.h), 0, 1);
+      const factor = Math.exp(clamp(dy, -800, 800) * 4e-3);
       const nextRange = Math.max(range * factor, Math.abs(range) * 1e-4, 1e-9);
       this.manualScale = {
-        min: centre - nextRange / 2,
-        max: centre + nextRange / 2
+        min: drag.anchor - (1 - ratio) * nextRange,
+        max: drag.anchor + ratio * nextRange
       };
       this.invalidate();
+      return;
+    }
+    if (this.timeDrag && geom) {
+      const drag = this.timeDrag;
+      const dx = point.x - drag.startX;
+      const factor = Math.exp(clamp(dx, -800, 800) * 4e-3);
+      const nextCount = clamp(drag.startCount / factor, MIN_BARS, Math.max(MIN_BARS, this.count));
+      const ratio = clamp(
+        (drag.startX - geom.layout.plotLeft) / Math.max(1, geom.layout.usableWidth),
+        0,
+        1
+      );
+      this.view.count = nextCount;
+      this.view.offset = this.clampOffset(drag.anchor - ratio * nextCount, nextCount);
+      this.invalidate();
+      return;
+    }
+    if (this.dragging && geom) {
+      this.dragDrawing(point, geom);
       return;
     }
     if (this.pendingDrawing && geom) {
@@ -1916,6 +2202,13 @@ var Chart = class {
       const pan = this.panning;
       const dx = point.x - pan.startX;
       const dy = point.y - pan.startY;
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const dt = Math.max(1, now - pan.lastT);
+      pan.vx = pan.vx * 0.65 + (point.x - pan.lastX) / dt * 0.35;
+      pan.vy = pan.vy * 0.65 + (point.y - pan.lastY) / dt * 0.35;
+      pan.lastX = point.x;
+      pan.lastY = point.y;
+      pan.lastT = now;
       const bars = dx / pan.plotsWidth * pan.count;
       this.view.offset = this.clampOffset(pan.startOffset - bars, pan.count);
       if (Math.abs(dy) >= 1) {
@@ -1931,16 +2224,22 @@ var Chart = class {
     }
     if (geom) {
       const overAxis = point.x > geom.layout.plotRight && point.y >= geom.layout.candleRect.y && point.y <= geom.layout.candleRect.y + geom.layout.candleRect.h;
-      this.canvas.style.cursor = this.legendHitAt(point.x, point.y) ? "pointer" : overAxis ? "ns-resize" : this.tool === "cursor" ? "crosshair" : "copy";
+      const overTimeAxis = point.x >= geom.layout.plotLeft && point.y > this.lastPaneBottom(geom.layout);
+      this.canvas.style.cursor = this.legendHitAt(point.x, point.y) ? "pointer" : overAxis ? "ns-resize" : overTimeAxis ? "ew-resize" : this.tool === "cursor" ? "crosshair" : "copy";
     }
     this.invalidateOverlay();
   }
   onPointerUp(event) {
-    if (this.pointers.delete(event.pointerId) && this.pointers.size < 2) {
-      this.pinch = null;
-      this.panning = null;
-      this.canvas.style.cursor = this.tool === "cursor" ? "crosshair" : "copy";
-      return;
+    if (event.pointerType === "touch") {
+      this.pointers.delete(event.pointerId);
+      if (this.pinch) {
+        this.pinch = null;
+        const remaining = [...this.pointers.entries()][0];
+        if (remaining) {
+          this.beginPan(remaining[0], remaining[1]);
+          return;
+        }
+      }
     }
     try {
       if (this.canvas.hasPointerCapture?.(event.pointerId)) {
@@ -1950,14 +2249,28 @@ var Chart = class {
     }
     if (this.axisDrag) {
       this.axisDrag = null;
-      this.canvas.style.cursor = "crosshair";
+      this.canvas.style.cursor = this.tool === "cursor" ? "crosshair" : "copy";
+      return;
+    }
+    if (this.timeDrag) {
+      this.timeDrag = null;
+      this.canvas.style.cursor = this.tool === "cursor" ? "crosshair" : "copy";
       return;
     }
     if (this.pendingDrawing) {
       this.finalizeDrawing();
       return;
     }
+    if (this.dragging) {
+      const drag = this.dragging;
+      this.dragging = null;
+      if (drag.moved) this.emitDrawings();
+      else this.onDrawingClick?.(drag.drawingId);
+      this.invalidate();
+      return;
+    }
     if (this.panning) {
+      this.startMomentum();
       this.panning = null;
       this.canvas.style.cursor = this.tool === "cursor" ? "crosshair" : "copy";
     }
@@ -1970,6 +2283,8 @@ var Chart = class {
     const geom = this.geom;
     this.panning = null;
     this.axisDrag = null;
+    this.timeDrag = null;
+    this.dragging = null;
     this.pendingDrawing = null;
     const [a, b] = points;
     const centre = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
@@ -1981,6 +2296,9 @@ var Chart = class {
       startDx: Math.max(1, Math.abs(a.x - b.x)),
       startDy: Math.max(1, Math.abs(a.y - b.y)),
       startCount: count,
+      // The bar and the price under the pinch centre stay under the fingers
+      // while they spread, shrink or slide, which is what makes the gesture
+      // feel like TradingView instead of a jumpy zoom.
       anchor: offset + ratio * count,
       ratio,
       startScale: scale2 ? { min: scale2.min, max: scale2.max } : null,
@@ -1996,17 +2314,25 @@ var Chart = class {
     const dy = Math.max(1, Math.abs(a.y - b.y));
     const pinch = this.pinch;
     const total = this.count;
+    const geom = this.geom;
+    const centre = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const ratio = geom ? clamp((centre.x - geom.layout.plotLeft) / Math.max(1, geom.layout.usableWidth), 0, 1) : pinch.ratio;
     if (total) {
       const nextCount = clamp(pinch.startCount * (pinch.startDx / dx), MIN_BARS, total);
       this.view.count = nextCount;
-      this.view.offset = this.clampOffset(pinch.anchor - pinch.ratio * nextCount, nextCount);
+      this.view.offset = this.clampOffset(pinch.anchor - ratio * nextCount, nextCount);
     }
-    if (pinch.startScale && Number.isFinite(pinch.priceAnchor)) {
+    if (pinch.startScale && Number.isFinite(pinch.priceAnchor) && geom) {
       const range = pinch.startScale.max - pinch.startScale.min;
       const nextRange = Math.max(range * (pinch.startDy / dy), Math.abs(range) * 1e-4, 1e-9);
+      const priceRatio = clamp(
+        (centre.y - geom.layout.candleRect.y) / Math.max(1, geom.layout.candleRect.h),
+        0,
+        1
+      );
       this.manualScale = {
-        min: pinch.priceAnchor - (1 - pinch.priceRatio) * nextRange,
-        max: pinch.priceAnchor + pinch.priceRatio * nextRange
+        min: pinch.priceAnchor - (1 - priceRatio) * nextRange,
+        max: pinch.priceAnchor + priceRatio * nextRange
       };
     }
     this.invalidate();
@@ -5876,6 +6202,108 @@ function closeIndicatorSettings() {
   indicatorModalId = null;
   $("indicator-modal").hidden = true;
 }
+var drawingModalId = null;
+var POSITION_LEVEL_FIELDS = [
+  { key: "entry", label: "Entry price" },
+  { key: "target", label: "Profit level" },
+  { key: "stop", label: "Stop level" }
+];
+var POSITION_SETTING_FIELDS = [
+  { key: "accountSize", label: "Account size", digits: 2 },
+  { key: "riskPercent", label: "Risk %", digits: 2 },
+  { key: "lotSize", label: "Lot size", digits: 4 },
+  { key: "leverage", label: "Leverage", digits: 2 },
+  { key: "qtyPrecision", label: "QTY precision", digits: 0 }
+];
+function drawingLabel(drawing) {
+  if (!drawing) return "Object";
+  if (drawing.type === "longpos") return "Long position";
+  if (drawing.type === "shortpos") return "Short position";
+  if (drawing.type === "frvp") return "Fixed range volume profile";
+  if (drawing.type === "hline") return "Horizontal line";
+  if (drawing.type === "trendline") return "Trend line";
+  if (drawing.type === "rect") return "Rectangle";
+  if (drawing.type === "fib") return "Fib retracement";
+  if (drawing.type === "measure") return "Measure";
+  return "Drawing";
+}
+function renderDrawingModal() {
+  const body = $("drawing-modal-body");
+  const drawing = drawingModalId ? chart.getDrawing(drawingModalId) : null;
+  body.innerHTML = "";
+  if (!drawing) return;
+  $("drawing-modal-title").textContent = drawingLabel(drawing);
+  const isPosition = drawing.type === "longpos" || drawing.type === "shortpos";
+  const levels = isPosition ? chart.positionLevels(drawing) : null;
+  const settings = isPosition ? chart.positionSettings(drawing) : null;
+  const grid = document.createElement("div");
+  grid.className = "indicator-modal-grid";
+  const commit = (patch) => {
+    chart.updateDrawing(drawing.id, patch);
+    renderDrawingModal();
+  };
+  const addField = (label, value, step, onCommit) => {
+    const row = document.createElement("label");
+    row.className = "indicator-modal-field";
+    const caption = document.createElement("span");
+    caption.textContent = label;
+    const input = document.createElement("input");
+    input.type = "number";
+    input.step = step;
+    input.value = value;
+    input.addEventListener("change", () => onCommit(input.value));
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") onCommit(input.value);
+    });
+    row.append(caption, input);
+    grid.appendChild(row);
+  };
+  if (isPosition && levels && settings) {
+    const digits = Number.isFinite(chart.precision) ? chart.precision : 5;
+    for (const field of POSITION_LEVEL_FIELDS) {
+      const value = levels[field.key];
+      addField(
+        field.label,
+        Number.isFinite(value) ? value.toFixed(digits) : "",
+        "any",
+        (next) => commit({ levels: { [field.key]: Number(next) } })
+      );
+    }
+    for (const field of POSITION_SETTING_FIELDS) {
+      addField(
+        field.label,
+        String(settings[field.key] ?? ""),
+        String(1 / 10 ** field.digits),
+        (value) => commit({ settings: { [field.key]: Number(value) } })
+      );
+    }
+    const metrics = chart.positionMetrics(drawing);
+    if (metrics) {
+      const note = document.createElement("p");
+      note.className = "panel-note";
+      note.textContent = `Qty ${metrics.qty.toFixed(metrics.settings.qtyPrecision)} \xB7 risk/reward 1:${metrics.rr.toFixed(2)} \xB7 target ${metrics.pnlAt(metrics.levels.target) >= 0 ? "+" : ""}${metrics.pnlAt(metrics.levels.target).toFixed(2)}`;
+      body.appendChild(grid);
+      body.appendChild(note);
+      return;
+    }
+  }
+  body.appendChild(grid);
+  const hint = document.createElement("p");
+  hint.className = "panel-note";
+  hint.textContent = isPosition ? "Drag the levels on the chart, or type exact prices here." : "Drag the handles on the chart to reshape this drawing.";
+  body.appendChild(hint);
+}
+function openDrawingSettings(id) {
+  const drawing = chart.getDrawing(id);
+  if (!drawing) return;
+  drawingModalId = id;
+  renderDrawingModal();
+  $("drawing-modal").hidden = false;
+}
+function closeDrawingSettings() {
+  drawingModalId = null;
+  $("drawing-modal").hidden = true;
+}
 function renderActiveList() {
   const list = $("active-list");
   const hiddenCount = state.active.filter((item) => item.hidden).length;
@@ -6887,6 +7315,16 @@ function setupPanel() {
   $("indicator-modal").addEventListener("mousedown", (event) => {
     if (event.target === $("indicator-modal")) closeIndicatorSettings();
   });
+  $("close-drawing-modal").addEventListener("click", closeDrawingSettings);
+  $("drawing-modal-done").addEventListener("click", closeDrawingSettings);
+  $("drawing-modal-remove").addEventListener("click", () => {
+    const id = drawingModalId;
+    closeDrawingSettings();
+    if (id) chart.removeDrawing(id);
+  });
+  $("drawing-modal").addEventListener("mousedown", (event) => {
+    if (event.target === $("drawing-modal")) closeDrawingSettings();
+  });
   $("interval-btn").addEventListener("click", (event) => {
     event.stopPropagation();
     $("charttype-menu").hidden = true;
@@ -7071,6 +7509,7 @@ function setupChartCallbacks() {
   };
   chart.onToolChange = (tool) => setActiveToolButton(tool);
   chart.onLegendClick = (id) => openIndicatorSettings(id);
+  chart.onDrawingClick = (id) => openDrawingSettings(id);
 }
 async function boot() {
   globalThis.__pyview = {

@@ -56,19 +56,24 @@ when the market reopens.
 - Drag the chart body to pan **both time and price**, including into the blank
   space after the newest candle.
 - Scroll over the chart to zoom time around the pointer.
-- Drag/wheel the price axis to change only the price range; its centre does not
-translate.
-- Double-click the chart to reset the view, or the axis to reset the price scale.
+- Drag the right price axis to stretch or compress **only** the price scale
+  (drag up to zoom in); the price you grab stays under the pointer and the chart
+  never slides sideways from the axis. Drag the bottom time axis the same way to
+  stretch or compress time without touching prices.
+- Double-click the chart to reset the view, or the price axis to reset the price
+  scale.
 - **Chart shift** (Settings → Chart shift) keeps 0–60 empty bar slots to the
   right of the price, so the newest candle is not glued to the axis. It defaults
   to 10 bars, is saved with the workspace, and is preserved while panning,
   zooming and streaming new bars.
-- **Phone:** one finger pans, two fingers pinch the chart (horizontal spread
-  zooms time, vertical spread zooms price, both anchored on the pinch centre).
-  The page itself never zooms — the viewport locks scale, the canvas owns
-  `touch-action` and the page cannot scroll or bounce — so the chart is the only
-  thing that responds to a gesture. The right panel is a full-screen drawer on a
-  phone and starts closed, so the chart gets the whole screen.
+- **Phone:** one finger pans and flings (the chart glides to a stop like the
+  TradingView chart); two fingers pinch, and sliding both fingers moves the
+  chart at the same time, with the bar and price under your fingers staying put.
+  Lifting one finger of a pinch continues the pan without a jump. The page
+  itself never zooms — the viewport locks scale, the canvas owns `touch-action`
+  and the page cannot scroll or bounce — so the chart is the only thing that
+  responds to a gesture. The right panel is a full-screen drawer on a phone and
+  starts closed, so the chart gets the whole screen.
 - **Indicator settings:** tap or click an indicator name in the chart legend to
   open its settings dialog with every `input.*` the script declares; changes
   redraw immediately and are saved with the workspace. The legend row is
@@ -78,9 +83,14 @@ translate.
 
 Beyond trend line, horizontal line, rectangle, Fibonacci and measure:
 
-- **Long / Short position** — click the entry, drag to the stop. The stop and a
-  2R target are drawn as red/green zones with price, percent and R:R tags, and
-  the box extends to the right edge of the chart.
+- **Long / Short position** — pick the tool, then click the entry and the trade
+  appears with a default stop and a 2R target (drag instead of clicking to set
+  the stop yourself). Profit and loss zones use the candle green/red, the price
+  scale carries entry/target/stop markers, and the caption shows quantity,
+  risk/reward and the live PnL coloured by profit or loss. Tap or click the box
+  to open its settings — account size, risk %, lot size, leverage, entry, profit
+  and stop levels, qty precision — or drag the target/stop/entry handles on the
+  chart. Levels and settings are saved with the workspace.
 - **Fixed Range Volume Profile** — drag a time range; volume is binned over the
   prices that range traded (each bar's volume spread across its high-low), with
   a point-of-control line and the 70% value area (VAH/VAL).

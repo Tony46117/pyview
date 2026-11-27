@@ -1273,6 +1273,115 @@ function closeIndicatorSettings() {
   $('indicator-modal').hidden = true;
 }
 
+/* ----------------------------------------------------- drawing settings */
+
+// Tapping a position on the chart opens this dialog, the TradingView object
+// settings equivalent for entry, target, stop and account size.
+let drawingModalId = null;
+
+const POSITION_LEVEL_FIELDS = [
+  { key: 'entry', label: 'Entry price' },
+  { key: 'target', label: 'Profit level' },
+  { key: 'stop', label: 'Stop level' },
+];
+
+const POSITION_SETTING_FIELDS = [
+  { key: 'accountSize', label: 'Account size', digits: 2 },
+  { key: 'riskPercent', label: 'Risk %', digits: 2 },
+  { key: 'lotSize', label: 'Lot size', digits: 4 },
+  { key: 'leverage', label: 'Leverage', digits: 2 },
+  { key: 'qtyPrecision', label: 'QTY precision', digits: 0 },
+];
+
+function drawingLabel(drawing) {
+  if (!drawing) return 'Object';
+  if (drawing.type === 'longpos') return 'Long position';
+  if (drawing.type === 'shortpos') return 'Short position';
+  if (drawing.type === 'frvp') return 'Fixed range volume profile';
+  if (drawing.type === 'hline') return 'Horizontal line';
+  if (drawing.type === 'trendline') return 'Trend line';
+  if (drawing.type === 'rect') return 'Rectangle';
+  if (drawing.type === 'fib') return 'Fib retracement';
+  if (drawing.type === 'measure') return 'Measure';
+  return 'Drawing';
+}
+
+function renderDrawingModal() {
+  const body = $('drawing-modal-body');
+  const drawing = drawingModalId ? chart.getDrawing(drawingModalId) : null;
+  body.innerHTML = '';
+  if (!drawing) return;
+  $('drawing-modal-title').textContent = drawingLabel(drawing);
+  const isPosition = drawing.type === 'longpos' || drawing.type === 'shortpos';
+  const levels = isPosition ? chart.positionLevels(drawing) : null;
+  const settings = isPosition ? chart.positionSettings(drawing) : null;
+  const grid = document.createElement('div');
+  grid.className = 'indicator-modal-grid';
+  const commit = (patch) => {
+    chart.updateDrawing(drawing.id, patch);
+    renderDrawingModal();
+  };
+  const addField = (label, value, step, onCommit) => {
+    const row = document.createElement('label');
+    row.className = 'indicator-modal-field';
+    const caption = document.createElement('span');
+    caption.textContent = label;
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.step = step;
+    input.value = value;
+    input.addEventListener('change', () => onCommit(input.value));
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') onCommit(input.value);
+    });
+    row.append(caption, input);
+    grid.appendChild(row);
+  };
+  if (isPosition && levels && settings) {
+    const digits = Number.isFinite(chart.precision) ? chart.precision : 5;
+    for (const field of POSITION_LEVEL_FIELDS) {
+      const value = levels[field.key];
+      addField(field.label, Number.isFinite(value) ? value.toFixed(digits) : '', 'any', (next) =>
+        commit({ levels: { [field.key]: Number(next) } }),
+      );
+    }
+    for (const field of POSITION_SETTING_FIELDS) {
+      addField(field.label, String(settings[field.key] ?? ''), String(1 / 10 ** field.digits), (value) =>
+        commit({ settings: { [field.key]: Number(value) } }),
+      );
+    }
+    const metrics = chart.positionMetrics(drawing);
+    if (metrics) {
+      const note = document.createElement('p');
+      note.className = 'panel-note';
+      note.textContent = `Qty ${metrics.qty.toFixed(metrics.settings.qtyPrecision)} · risk/reward 1:${metrics.rr.toFixed(2)} · target ${metrics.pnlAt(metrics.levels.target) >= 0 ? '+' : ''}${metrics.pnlAt(metrics.levels.target).toFixed(2)}`;
+      body.appendChild(grid);
+      body.appendChild(note);
+      return;
+    }
+  }
+  body.appendChild(grid);
+  const hint = document.createElement('p');
+  hint.className = 'panel-note';
+  hint.textContent = isPosition
+    ? 'Drag the levels on the chart, or type exact prices here.'
+    : 'Drag the handles on the chart to reshape this drawing.';
+  body.appendChild(hint);
+}
+
+function openDrawingSettings(id) {
+  const drawing = chart.getDrawing(id);
+  if (!drawing) return;
+  drawingModalId = id;
+  renderDrawingModal();
+  $('drawing-modal').hidden = false;
+}
+
+function closeDrawingSettings() {
+  drawingModalId = null;
+  $('drawing-modal').hidden = true;
+}
+
 function renderActiveList() {
   const list = $('active-list');
   const hiddenCount = state.active.filter((item) => item.hidden).length;
@@ -2444,6 +2553,17 @@ function setupPanel() {
     if (event.target === $('indicator-modal')) closeIndicatorSettings();
   });
 
+  $('close-drawing-modal').addEventListener('click', closeDrawingSettings);
+  $('drawing-modal-done').addEventListener('click', closeDrawingSettings);
+  $('drawing-modal-remove').addEventListener('click', () => {
+    const id = drawingModalId;
+    closeDrawingSettings();
+    if (id) chart.removeDrawing(id);
+  });
+  $('drawing-modal').addEventListener('mousedown', (event) => {
+    if (event.target === $('drawing-modal')) closeDrawingSettings();
+  });
+
   $('interval-btn').addEventListener('click', (event) => {
     event.stopPropagation();
     $('charttype-menu').hidden = true;
@@ -2642,6 +2762,7 @@ function setupChartCallbacks() {
   };
   chart.onToolChange = (tool) => setActiveToolButton(tool);
   chart.onLegendClick = (id) => openIndicatorSettings(id);
+  chart.onDrawingClick = (id) => openDrawingSettings(id);
 }
 
 async function boot() {
