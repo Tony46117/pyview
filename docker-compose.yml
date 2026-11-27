@@ -1,0 +1,16 @@
+services:
+  pyview:
+    build: .
+    image: pyview:latest
+    container_name: pyview
+    ports:
+      - "5000:5000"
+    environment:
+      PORT: "5000"
+      PYVIEW_DATA_PORT: "5001"
+      PYVIEW_DATA_URL: "http://127.0.0.1:5001"
+    volumes:
+      # Keep the saved workspace (watchlist, drawings, settings) across runs.
+      - ./workspace.json:/app/workspace.json
+      - ./data:/app/data
+    restart: unless-stopped

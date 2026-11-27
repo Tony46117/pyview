@@ -20,6 +20,20 @@ The script:
 `python app.py` still works for data-service-only development (on `:5000`
 by default), but the normal entry point is the Rust server.
 
+### Docker
+
+No toolchain needed: the image builds the Rust server and installs the Python
+data service, then runs both under one entrypoint.
+
+```bash
+docker compose up --build      # or: docker build -t pyview . && docker run -p 5000:5000 pyview
+```
+
+Then open <http://localhost:5000>. `workspace.json` and `data/` are mounted
+from the project directory by `docker-compose.yml`, so the saved workspace and
+caches survive a restart. The image is self-contained and works on any host
+with Docker (Linux, macOS, Windows/WSL).
+
 ## Architecture
 
 | Layer | File | Responsibility |
@@ -55,6 +69,8 @@ when the market reopens.
 
 - Drag the chart body to pan **both time and price**, including into the blank
   space after the newest candle.
+- The price axis labels a level every ~26 px, so the grid carries the levels
+  between the round hundreds instead of only the numbers ending in zero.
 - Scroll over the chart to zoom time around the pointer.
 - Drag the right price axis to stretch or compress **only** the price scale
   (drag up to zoom in); the price you grab stays under the pointer and the chart
@@ -89,8 +105,10 @@ Beyond trend line, horizontal line, rectangle, Fibonacci and measure:
   scale carries entry/target/stop markers, and the caption shows quantity,
   risk/reward and the live PnL coloured by profit or loss. Tap or click the box
   to open its settings — account size, risk %, lot size, leverage, entry, profit
-  and stop levels, qty precision — or drag the target/stop/entry handles on the
-  chart. Levels and settings are saved with the workspace.
+  and stop levels, qty precision. On the chart the trade is a free object:
+  drag the body to slide it through time and price, drag the bar on its left
+  edge to move it along the time axis only, and drag the target/stop/entry
+  lines to resize the levels. Levels and settings are saved with the workspace.
 - **Fixed Range Volume Profile** — drag a time range; volume is binned over the
   prices that range traded (each bar's volume spread across its high-low), with
   a point-of-control line and the 70% value area (VAH/VAL).

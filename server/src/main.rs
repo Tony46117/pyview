@@ -151,10 +151,15 @@ async fn main() {
     let data_url = std::env::var("PYVIEW_DATA_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:5001".to_string());
 
-    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("server lives inside the project")
-        .to_path_buf();
+    // The compile-time path only works when the binary runs where it was built;
+    // a container mounts the project somewhere else, so PYVIEW_ROOT wins.
+    let project = match std::env::var("PYVIEW_ROOT") {
+        Ok(root) if !root.is_empty() => PathBuf::from(root),
+        _ => PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("server lives inside the project")
+            .to_path_buf(),
+    };
     let static_root = project.join("static");
     let index = static_root.join("index.html");
     if !index.exists() {

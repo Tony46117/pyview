@@ -170,11 +170,17 @@ var Chart = class {
     this.onDrawingClick = null;
     this.raf = typeof requestAnimationFrame === "function" ? (callback) => requestAnimationFrame(callback) : (callback) => setTimeout(callback, 16);
     this.bindEvents();
-    if (typeof ResizeObserver !== "undefined" && baseCanvas.parentElement) {
+    if (typeof ResizeObserver !== "undefined") {
       this.resizeObserver = new ResizeObserver(() => this.resize());
-      this.resizeObserver.observe(baseCanvas.parentElement);
+      for (const element of [baseCanvas.parentElement, document.documentElement]) {
+        if (element) this.resizeObserver.observe(element);
+      }
     }
-    globalThis.window?.addEventListener?.("resize", () => this.resize());
+    const watch = globalThis.window;
+    watch?.addEventListener?.("resize", () => this.resize());
+    watch?.addEventListener?.("orientationchange", () => this.resize());
+    document.addEventListener("fullscreenchange", () => this.resize());
+    watch?.visualViewport?.addEventListener?.("resize", () => this.resize());
     this.resize();
   }
   /* ------------------------------------------------------------ data API */
@@ -305,7 +311,9 @@ var Chart = class {
   }
   setDrawings(list) {
     this.drawings = Array.isArray(list) ? list.filter(Boolean) : [];
-    this.selectedId = null;
+    if (this.selectedId && !this.drawings.some((item) => item.id === this.selectedId)) {
+      this.selectedId = null;
+    }
     this.invalidate();
   }
   getDrawings() {
@@ -449,9 +457,13 @@ var Chart = class {
     const parent = this.canvas.parentElement;
     if (!parent) return;
     const rect = parent.getBoundingClientRect();
-    this.width = Math.max(120, Math.floor(rect.width));
-    this.height = Math.max(120, Math.floor(rect.height));
+    const width = Math.max(120, Math.floor(rect.width));
+    const height = Math.max(120, Math.floor(rect.height));
     const dpr = window.devicePixelRatio || 1;
+    if (width === this.width && height === this.height && dpr === this.dpr) return;
+    this.width = width;
+    this.height = height;
+    this.dpr = dpr;
     for (const canvas of [this.canvas, this.overlay]) {
       canvas.width = Math.floor(this.width * dpr);
       canvas.height = Math.floor(this.height * dpr);
@@ -700,7 +712,7 @@ var Chart = class {
   }
   drawGrid(ctx, geom) {
     const { layout, extent, toY, start, end } = geom;
-    const step = niceStep(extent.max - extent.min, clamp(layout.candleRect.h / 52, 3, 9));
+    const step = niceStep(extent.max - extent.min, clamp(layout.candleRect.h / 26, 6, 40));
     const digits = this.precision;
     ctx.font = "11px ui-sans-serif, system-ui, -apple-system, sans-serif";
     ctx.textBaseline = "middle";
@@ -1415,6 +1427,7 @@ var Chart = class {
       const liveText = `${pnl >= 0 ? "+" : "-"}${money(pnl)} (${percentOf(Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry)})`;
       ctx.textAlign = "left";
       const boxTop = Math.min(rewardTop, riskTop);
+      const boxBottom = Math.max(rewardBottom, riskBottom);
       const captionY = boxTop + 18;
       const plotWidth = geom.layout.plotRight - geom.layout.plotLeft - 6;
       for (const [text, colour2, dy] of [
@@ -1433,10 +1446,16 @@ var Chart = class {
         ctx.fillText(shown, tagX + 6, captionY + dy);
       }
       if (selected) {
+        const gripTop = boxTop + 24;
+        const gripBottom = Math.max(gripTop + 14, boxBottom - 10);
+        ctx.fillStyle = "rgba(223, 228, 238, 0.3)";
+        ctx.fillRect(left2 - 1.5, gripTop, 4, gripBottom - gripTop);
         ctx.fillStyle = this.ui.strong;
-        for (const value of [levels.target, levels.entry, levels.stop]) {
+        for (const value of right2 - left2 < 130 ? [] : [levels.target, levels.entry, levels.stop]) {
+          const y = toY(value);
+          if (y < boxTop - 1 || y > boxBottom + 1) continue;
           ctx.beginPath();
-          ctx.arc(left2, toY(value), 3, 0, Math.PI * 2);
+          ctx.arc(left2 + 11, y, 3.4, 0, Math.PI * 2);
           ctx.fill();
         }
       }
@@ -1627,7 +1646,7 @@ var Chart = class {
         const levels = this.positionLevels(drawing);
         const top = levels ? Math.min(geom.toY(levels.target), geom.toY(levels.stop)) : Math.min(y1, y2);
         const bottom = levels ? Math.max(geom.toY(levels.target), geom.toY(levels.stop)) : Math.max(y1, y2);
-        if (x >= x1 - 6 && x <= geom.layout.plotRight && y >= top - 4 && y <= bottom + 4) return drawing;
+        if (x >= x1 - 9 && x <= geom.layout.plotRight && y >= top - 4 && y <= bottom + 4) return drawing;
       } else {
         const left = Math.min(x1, x2) - 4;
         const right = Math.max(x1, x2) + 4;
@@ -1740,10 +1759,18 @@ var Chart = class {
     const levels = this.positionLevels(drawing);
     if (!geom || !levels) return null;
     const left = geom.xOf(drawing.p1.index);
-    if (point.x < left - 6 || point.x > geom.layout.plotRight) return null;
+    if (point.x < left - 9 || point.x > geom.layout.plotRight) return null;
     const near = (value) => Math.abs(geom.toY(value) - point.y) <= 7;
-    const handle = near(levels.target) ? "target" : near(levels.stop) ? "stop" : near(levels.entry) ? "entry" : "body";
-    return { drawingId: drawing.id, handle, originY: point.y, origin: { ...levels }, moved: false };
+    const handle = point.x <= left + 7 ? "left" : near(levels.target) ? "target" : near(levels.stop) ? "stop" : near(levels.entry) ? "entry" : "body";
+    return {
+      drawingId: drawing.id,
+      handle,
+      originX: point.x,
+      originY: point.y,
+      originIndex: drawing.p1.index,
+      origin: { ...levels },
+      moved: false
+    };
   }
   dragDrawing(point, geom) {
     const drag = this.dragging;
@@ -1753,15 +1780,19 @@ var Chart = class {
       this.dragging = null;
       return;
     }
-    const shift = geom.toPrice(point.y) - geom.toPrice(drag.originY);
-    if (Math.abs(point.y - drag.originY) > 2) drag.moved = true;
+    const dx = point.x - drag.originX;
+    const dy = point.y - drag.originY;
+    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) drag.moved = true;
     const next = { ...drag.origin };
-    if (drag.handle === "body") {
-      next.entry += shift;
-      next.target += shift;
-      next.stop += shift;
-    } else {
-      next[drag.handle] += shift;
+    if (drag.handle !== "left") {
+      const shift = geom.toPrice(point.y) - geom.toPrice(drag.originY);
+      if (drag.handle === "body") {
+        next.entry += shift;
+        next.target += shift;
+        next.stop += shift;
+      } else {
+        next[drag.handle] += shift;
+      }
     }
     if (drawing.type === "longpos") {
       next.stop = Math.min(next.stop, next.entry - Math.abs(next.entry) * 1e-6);
@@ -1770,9 +1801,11 @@ var Chart = class {
       next.stop = Math.max(next.stop, next.entry + Math.abs(next.entry) * 1e-6);
       next.target = Math.min(next.target, next.entry - Math.abs(next.entry) * 1e-6);
     }
+    const bars = drag.handle === "body" || drag.handle === "left" ? dx / Math.max(1e-4, geom.barWidth) : 0;
+    const index = clamp((drag.originIndex ?? drawing.p1.index) + bars, -20, this.count + 60);
     drawing.levels = next;
-    drawing.p1 = { ...drawing.p1, price: next.entry };
-    drawing.p2 = { ...drawing.p2 || drawing.p1, price: next.stop };
+    drawing.p1 = { ...drawing.p1, index, price: next.entry };
+    drawing.p2 = { ...drawing.p2 || drawing.p1, index, price: next.stop };
     this.invalidate();
   }
   /* --------------------------------------------------------------- overlay */
@@ -2225,7 +2258,8 @@ var Chart = class {
     if (geom) {
       const overAxis = point.x > geom.layout.plotRight && point.y >= geom.layout.candleRect.y && point.y <= geom.layout.candleRect.y + geom.layout.candleRect.h;
       const overTimeAxis = point.x >= geom.layout.plotLeft && point.y > this.lastPaneBottom(geom.layout);
-      this.canvas.style.cursor = this.legendHitAt(point.x, point.y) ? "pointer" : overAxis ? "ns-resize" : overTimeAxis ? "ew-resize" : this.tool === "cursor" ? "crosshair" : "copy";
+      const grabbable = this.tool === "cursor" && !overAxis && !overTimeAxis && this.hitTestDrawing(point.x, point.y);
+      this.canvas.style.cursor = this.legendHitAt(point.x, point.y) ? "pointer" : overAxis ? "ns-resize" : overTimeAxis ? "ew-resize" : grabbable ? "move" : this.tool === "cursor" ? "crosshair" : "copy";
     }
     this.invalidateOverlay();
   }

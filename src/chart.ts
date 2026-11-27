@@ -202,11 +202,20 @@ export class Chart {
         : (callback) => setTimeout(callback, 16);
 
     this.bindEvents();
-    if (typeof ResizeObserver !== 'undefined' && baseCanvas.parentElement) {
+    // Fullscreen, a rotated phone and a dragged window all mean "measure me
+    // again": the observer covers layout changes, the listeners cover the rest
+    // (fullscreen swaps the viewport without always resizing the parent first).
+    if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.resize());
-      this.resizeObserver.observe(baseCanvas.parentElement);
+      for (const element of [baseCanvas.parentElement, document.documentElement]) {
+        if (element) this.resizeObserver.observe(element);
+      }
     }
-    globalThis.window?.addEventListener?.('resize', () => this.resize());
+    const watch = globalThis.window;
+    watch?.addEventListener?.('resize', () => this.resize());
+    watch?.addEventListener?.('orientationchange', () => this.resize());
+    document.addEventListener('fullscreenchange', () => this.resize());
+    watch?.visualViewport?.addEventListener?.('resize', () => this.resize());
     this.resize();
   }
 
@@ -353,7 +362,11 @@ export class Chart {
 
   setDrawings(list) {
     this.drawings = Array.isArray(list) ? list.filter(Boolean) : [];
-    this.selectedId = null;
+    // A live-data refresh re-sends the same list; keeping the selection means
+    // the position you just placed does not drop its handles every minute.
+    if (this.selectedId && !this.drawings.some((item) => item.id === this.selectedId)) {
+      this.selectedId = null;
+    }
     this.invalidate();
   }
 
@@ -527,9 +540,16 @@ export class Chart {
     const parent = this.canvas.parentElement;
     if (!parent) return;
     const rect = parent.getBoundingClientRect();
-    this.width = Math.max(120, Math.floor(rect.width));
-    this.height = Math.max(120, Math.floor(rect.height));
+    const width = Math.max(120, Math.floor(rect.width));
+    const height = Math.max(120, Math.floor(rect.height));
     const dpr = window.devicePixelRatio || 1;
+    // ResizeObserver fires a burst of callbacks while a window is dragged or
+    // goes fullscreen; repainting the whole chart for an unchanged size is what
+    // made the app feel like it had hung, so identical measurements bail out.
+    if (width === this.width && height === this.height && dpr === this.dpr) return;
+    this.width = width;
+    this.height = height;
+    this.dpr = dpr;
     for (const canvas of [this.canvas, this.overlay]) {
       canvas.width = Math.floor(this.width * dpr);
       canvas.height = Math.floor(this.height * dpr);
@@ -806,7 +826,10 @@ export class Chart {
 
   drawGrid(ctx, geom) {
     const { layout, extent, toY, start, end } = geom;
-    const step = niceStep(extent.max - extent.min, clamp(layout.candleRect.h / 52, 3, 9));
+    // One line every ~26 px rather than every ~52: the axis then shows the
+    // levels between the round hundreds (3652.1, 3652.2 ...) instead of only
+    // the ones that happen to end in zero.
+    const step = niceStep(extent.max - extent.min, clamp(layout.candleRect.h / 26, 6, 40));
     const digits = this.precision;
     ctx.font = '11px ui-sans-serif, system-ui, -apple-system, sans-serif';
     ctx.textBaseline = 'middle';
@@ -1616,6 +1639,7 @@ export class Chart {
       // lands on top of the target/stop labels, and it stays inside the plot
       // even when the entry bar is off screen on a phone.
       const boxTop = Math.min(rewardTop, riskTop);
+      const boxBottom = Math.max(rewardBottom, riskBottom);
       const captionY = boxTop + 18;
       const plotWidth = geom.layout.plotRight - geom.layout.plotLeft - 6;
       for (const [text, colour, dy] of [
@@ -1634,12 +1658,21 @@ export class Chart {
         ctx.fillText(shown, tagX + 6, captionY + dy);
       }
 
-      // Grab handles for the three levels once the tool is selected.
+      // Handles once selected: a bar on the left edge slides the trade through
+      // time, a dot on each level line resizes the risk/reward.
       if (selected) {
+        const gripTop = boxTop + 24;
+        const gripBottom = Math.max(gripTop + 14, boxBottom - 10);
+        ctx.fillStyle = 'rgba(223, 228, 238, 0.3)';
+        ctx.fillRect(left - 1.5, gripTop, 4, gripBottom - gripTop);
         ctx.fillStyle = this.ui.strong;
-        for (const value of [levels.target, levels.entry, levels.stop]) {
+        // Dots only when the box is wide enough that they cannot sit on top of
+        // the level labels, which is the case on a narrow phone chart.
+        for (const value of right - left < 130 ? [] : [levels.target, levels.entry, levels.stop]) {
+          const y = toY(value);
+          if (y < boxTop - 1 || y > boxBottom + 1) continue;
           ctx.beginPath();
-          ctx.arc(left, toY(value), 3, 0, Math.PI * 2);
+          ctx.arc(left + 11, y, 3.4, 0, Math.PI * 2);
           ctx.fill();
         }
       }
@@ -1839,12 +1872,13 @@ export class Chart {
       } else if (drawing.type === 'trendline' || drawing.type === 'measure') {
         if (distanceToSegment(x, y, x1, y1, x2, y2) <= 6) return drawing;
       } else if (drawing.type === 'longpos' || drawing.type === 'shortpos') {
-        // The whole profit/loss box is clickable, from the entry bar to the
-        // right edge, so a tap anywhere on the trade opens its settings.
+        // The whole profit/loss box is grabbable, from the entry bar to the
+        // right edge, so the trade can be dragged from anywhere inside it and
+        // a tap opens its settings.
         const levels = this.positionLevels(drawing);
         const top = levels ? Math.min(geom.toY(levels.target), geom.toY(levels.stop)) : Math.min(y1, y2);
         const bottom = levels ? Math.max(geom.toY(levels.target), geom.toY(levels.stop)) : Math.max(y1, y2);
-        if (x >= x1 - 6 && x <= geom.layout.plotRight && y >= top - 4 && y <= bottom + 4) return drawing;
+        if (x >= x1 - 9 && x <= geom.layout.plotRight && y >= top - 4 && y <= bottom + 4) return drawing;
       } else {
         const left = Math.min(x1, x2) - 4;
         const right = Math.max(x1, x2) + 4;
@@ -1974,16 +2008,29 @@ export class Chart {
     const levels = this.positionLevels(drawing);
     if (!geom || !levels) return null;
     const left = geom.xOf(drawing.p1.index);
-    if (point.x < left - 6 || point.x > geom.layout.plotRight) return null;
+    if (point.x < left - 9 || point.x > geom.layout.plotRight) return null;
+    // The bar on the left edge slides the whole trade along the time axis, the
+    // level lines resize it, and the body moves it in time and in price.
     const near = (value) => Math.abs(geom.toY(value) - point.y) <= 7;
-    const handle = near(levels.target)
-      ? 'target'
-      : near(levels.stop)
-        ? 'stop'
-        : near(levels.entry)
-          ? 'entry'
-          : 'body';
-    return { drawingId: drawing.id, handle, originY: point.y, origin: { ...levels }, moved: false };
+    const handle =
+      point.x <= left + 7
+        ? 'left'
+        : near(levels.target)
+          ? 'target'
+          : near(levels.stop)
+            ? 'stop'
+            : near(levels.entry)
+              ? 'entry'
+              : 'body';
+    return {
+      drawingId: drawing.id,
+      handle,
+      originX: point.x,
+      originY: point.y,
+      originIndex: drawing.p1.index,
+      origin: { ...levels },
+      moved: false,
+    };
   }
 
   dragDrawing(point, geom) {
@@ -1994,15 +2041,19 @@ export class Chart {
       this.dragging = null;
       return;
     }
-    const shift = geom.toPrice(point.y) - geom.toPrice(drag.originY);
-    if (Math.abs(point.y - drag.originY) > 2) drag.moved = true;
+    const dx = point.x - drag.originX;
+    const dy = point.y - drag.originY;
+    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) drag.moved = true;
     const next = { ...drag.origin };
-    if (drag.handle === 'body') {
-      next.entry += shift;
-      next.target += shift;
-      next.stop += shift;
-    } else {
-      next[drag.handle] += shift;
+    if (drag.handle !== 'left') {
+      const shift = geom.toPrice(point.y) - geom.toPrice(drag.originY);
+      if (drag.handle === 'body') {
+        next.entry += shift;
+        next.target += shift;
+        next.stop += shift;
+      } else {
+        next[drag.handle] += shift;
+      }
     }
     if (drawing.type === 'longpos') {
       next.stop = Math.min(next.stop, next.entry - Math.abs(next.entry) * 1e-6);
@@ -2011,9 +2062,13 @@ export class Chart {
       next.stop = Math.max(next.stop, next.entry + Math.abs(next.entry) * 1e-6);
       next.target = Math.min(next.target, next.entry - Math.abs(next.entry) * 1e-6);
     }
+    // Dragging the body or the left bar also slides the trade through time, so
+    // it can be parked on any bar instead of staying welded to the first click.
+    const bars = drag.handle === 'body' || drag.handle === 'left' ? dx / Math.max(0.0001, geom.barWidth) : 0;
+    const index = clamp((drag.originIndex ?? drawing.p1.index) + bars, -20, this.count + 60);
     drawing.levels = next;
-    drawing.p1 = { ...drawing.p1, price: next.entry };
-    drawing.p2 = { ...(drawing.p2 || drawing.p1), price: next.stop };
+    drawing.p1 = { ...drawing.p1, index, price: next.entry };
+    drawing.p2 = { ...(drawing.p2 || drawing.p1), index, price: next.stop };
     this.invalidate();
   }
 
@@ -2549,15 +2604,19 @@ export class Chart {
         point.y <= geom.layout.candleRect.y + geom.layout.candleRect.h;
       const overTimeAxis =
         point.x >= geom.layout.plotLeft && point.y > this.lastPaneBottom(geom.layout);
+      const grabbable =
+        this.tool === 'cursor' && !overAxis && !overTimeAxis && this.hitTestDrawing(point.x, point.y);
       this.canvas.style.cursor = this.legendHitAt(point.x, point.y)
         ? 'pointer'
         : overAxis
           ? 'ns-resize'
           : overTimeAxis
             ? 'ew-resize'
-            : this.tool === 'cursor'
-              ? 'crosshair'
-              : 'copy';
+            : grabbable
+              ? 'move'
+              : this.tool === 'cursor'
+                ? 'crosshair'
+                : 'copy';
     }
 
     this.invalidateOverlay();

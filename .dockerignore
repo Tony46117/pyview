@@ -1,0 +1,11 @@
+.git
+.venv
+node_modules
+__pycache__
+*.pyc
+server/target
+data
+history.json
+tools
+static/js/*.map
+*.log
