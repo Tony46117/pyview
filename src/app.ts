@@ -1,0 +1,2619 @@
+import { Chart } from './chart';
+import { BUILTIN_INDICATORS, INDICATOR_TEMPLATE, runIndicator } from './indicators';
+import { initFactory } from './factory';
+import * as ta from './ta';
+
+const $ = (id) => document.getElementById(id);
+
+const SNAPSHOT_KEY = 'pyview.snapshot.v1';
+const CHART_TYPES = new Set(['candles', 'hollow', 'bars', 'line', 'area', 'heikin']);
+const TABS = new Set(['summary', 'indicators', 'data', 'watchlist', 'alerts', 'settings']);
+const DEFAULT_SYMBOL = 'XAUUSD';
+const DEFAULT_NAME = 'Gold / U.S. Dollar';
+const CHART_TYPE_LABELS = {
+  candles: 'Candles',
+  hollow: 'Hollow candles',
+  bars: 'OHLC bars',
+  line: 'Line',
+  area: 'Area',
+  heikin: 'Heikin Ashi',
+};
+const HISTORY_CACHE_LIMIT = 40;
+const OVERVIEW_CACHE_TTL = 300000;
+
+const RANGE_PREFERENCE = ['6mo', '1mo', '3mo', '1y', '5d', '1d', '2y', '5y', 'ytd', 'max'];
+const SYMBOL_RE = /^[A-Za-z0-9.^=\-]{1,24}$/;
+const INTRADAY = new Set(['1m', '5m', '15m', '30m', '1h']);
+const MAX_DATA_ROWS = 150;
+const DEFAULT_WATCHLIST = ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'BTC-USD'];
+const VOLUME_INDICATOR_ID = 'builtin:volume';
+const DEFAULT_SETTINGS = {
+  chartType: 'candles',
+  logScale: false,
+  showGrid: true,
+  background: '#131722',
+  gridColor: '#1e2430',
+  upColor: '#089981',
+  downColor: '#f23645',
+  upBorderColor: '#089981',
+  downBorderColor: '#f23645',
+  upWickColor: '#089981',
+  downWickColor: '#f23645',
+  borderVisible: true,
+  wickVisible: true,
+  lineColor: '#2962ff',
+  live: false,
+  chartShift: 10,
+};
+
+const clampShift = (value) => Math.min(Math.max(Math.round(Number(value) || 0), 0), 60);
+
+const chart = new Chart($('chart'), $('chart-overlay'));
+
+
+
+const state = {
+  meta: null,
+  symbol: DEFAULT_SYMBOL,
+  name: DEFAULT_NAME,
+  interval: '1d',
+  range: '6mo',
+  candles: [],
+  dataMeta: null,
+  active: [],
+  customs: [],
+  results: [],
+  errors: new Map(),
+  expanded: new Set(),
+  tab: 'watchlist',
+  instrument: { symbol: DEFAULT_SYMBOL, name: DEFAULT_NAME, exchange: 'FX', type: 'Commodity' },
+  settings: { ...DEFAULT_SETTINGS },
+  watchlist: [...DEFAULT_WATCHLIST],
+  quotes: new Map(),
+  drawings: {},
+  alerts: [],
+  overview: null,
+  lastSummary: null,
+  undoStack: [],
+  redoStack: [],
+  applyingHistory: false,
+  replay: null,
+  token: 0,
+  liveTimer: null,
+  liveInFlight: false,
+  livePrice: null,
+  livePrevClose: null,
+  liveBarTime: null,
+  spot: null,
+  spotStream: null,
+  lastRefreshAt: 0,
+  quoteTimer: null,
+  clockTimer: null,
+  serverSaveTimer: null,
+  statusText: 'Connecting…',
+  renderStats: null,
+  searchResults: [],
+  searchIndex: -1,
+  searchTimer: null,
+  editingId: null,
+  // Legacy workspaces stored volume as a chart setting; it is migrated into
+  // the indicator list the first time such a workspace is loaded.
+  legacyShowVolume: false,
+};
+
+const historyCache = new Map();
+const overviewCache = new Map();
+
+const uid = () =>
+  typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `id-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+/* ------------------------------------------------------------------ utils */
+
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function fmtNumber(value, digits = chart.precision) {
+  if (!Number.isFinite(value)) return '—';
+  return value.toLocaleString('en-US', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
+function formatCompact(value) {
+  if (!Number.isFinite(value)) return '—';
+  const abs = Math.abs(value);
+  if (abs >= 1e9) return `${(value / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `${(value / 1e6).toFixed(2)}M`;
+  if (abs >= 1e3) return `${(value / 1e3).toFixed(1)}K`;
+  return String(Math.round(value));
+}
+
+function formatWatchPrice(value) {
+  if (!Number.isFinite(value)) return '—';
+  return value.toLocaleString('en-US', {
+    minimumFractionDigits: 5,
+    maximumFractionDigits: 5,
+  });
+}
+
+function candleColumns(rows) {
+  const data = { time: [], open: [], high: [], low: [], close: [], volume: [] };
+  for (const [time, open, high, low, close, volume] of rows) {
+    data.time.push(time);
+    data.open.push(open);
+    data.high.push(high);
+    data.low.push(low);
+    data.close.push(close);
+    data.volume.push(volume);
+  }
+  return data;
+}
+
+function lastValue(series) {
+  for (let i = series.length - 1; i >= 0; i--) {
+    if (series[i] != null) return series[i];
+  }
+  return null;
+}
+
+function intervalLabel() {
+  return state.meta?.intervals.find((item) => item.id === state.interval)?.label || state.interval;
+}
+
+function rangeLabel() {
+  return (
+    state.meta?.intervals
+      .find((item) => item.id === state.interval)
+      ?.ranges.find((item) => item.id === state.range)?.label || state.range
+  );
+}
+
+function drawingKey() {
+  return `${state.symbol}|${state.interval}`;
+}
+
+let statusPaintedAt = 0;
+
+// onRenderStats fires every animation frame while panning; the readout does
+// not need to be re-laid-out that often, so it is throttled unless forced.
+function renderStatus(force = false) {
+  const now = performance.now();
+  if (!force && now - statusPaintedAt < 200) return;
+  statusPaintedAt = now;
+  const draw = state.renderStats ? ` · draw ${state.renderStats.ms.toFixed(1)} ms` : '';
+  $('status').textContent = `${state.statusText}${draw}`;
+}
+
+function setStatus(text) {
+  state.statusText = text;
+  renderStatus(true);
+}
+
+function showMessage(text, isError = false) {
+  const element = $('chart-message');
+  element.hidden = false;
+  element.textContent = text;
+  element.classList.toggle('error', Boolean(isError));
+}
+
+function hideMessage() {
+  const element = $('chart-message');
+  element.hidden = true;
+  element.textContent = '';
+  element.classList.remove('error');
+}
+
+function setLoading(loading) {
+  if (loading) showMessage('Loading chart…');
+  else if ($('chart-message').textContent === 'Loading chart…') hideMessage();
+}
+
+async function fetchJSON(url) {
+  const response = await fetch(url);
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) throw new Error(payload?.error || `Request failed (${response.status})`);
+  return payload;
+}
+
+function downloadBlob(content, filename, type) {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/* -------------------------------------------------------------- persistence */
+
+function parseStored(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+const isHexColor = (value) => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
+
+function readLocalSnapshot() {
+  const snapshot = parseStored(SNAPSHOT_KEY);
+  return snapshot && typeof snapshot === 'object' ? snapshot : null;
+}
+
+function applySnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return false;
+
+  if (typeof snapshot.symbol === 'string' && SYMBOL_RE.test(snapshot.symbol)) {
+    state.symbol = snapshot.symbol.toUpperCase();
+  }
+  if (typeof snapshot.name === 'string' && snapshot.name) state.name = snapshot.name;
+  if (snapshot.instrument && typeof snapshot.instrument === 'object') {
+    state.instrument = {
+      symbol: state.symbol,
+      name: snapshot.instrument.name || state.name,
+      exchange: snapshot.instrument.exchange || '',
+      type: snapshot.instrument.type || '',
+    };
+  }
+  if (state.meta?.intervals.some((item) => item.id === snapshot.interval)) {
+    state.interval = snapshot.interval;
+  }
+  const spec = state.meta?.intervals.find((item) => item.id === state.interval);
+  if (spec?.ranges.some((item) => item.id === snapshot.range)) state.range = snapshot.range;
+
+  if (snapshot.settings && typeof snapshot.settings === 'object') {
+    state.settings = { ...DEFAULT_SETTINGS, ...snapshot.settings };
+    if (!CHART_TYPES.has(state.settings.chartType)) state.settings.chartType = 'candles';
+    for (const key of [
+      'background',
+      'gridColor',
+      'upColor',
+      'downColor',
+      'upBorderColor',
+      'downBorderColor',
+      'upWickColor',
+      'downWickColor',
+      'lineColor',
+    ]) {
+      if (!isHexColor(state.settings[key])) state.settings[key] = DEFAULT_SETTINGS[key];
+    }
+    // Workspaces saved before borders/wicks became editable keep their old
+    // look by inheriting the body colour instead of jumping to new defaults.
+    const saved = snapshot.settings;
+    if (!Object.prototype.hasOwnProperty.call(saved, 'upBorderColor')) {
+      state.settings.upBorderColor = state.settings.upColor;
+    }
+    if (!Object.prototype.hasOwnProperty.call(saved, 'downBorderColor')) {
+      state.settings.downBorderColor = state.settings.downColor;
+    }
+    if (!Object.prototype.hasOwnProperty.call(saved, 'upWickColor')) {
+      state.settings.upWickColor = state.settings.upBorderColor;
+    }
+    if (!Object.prototype.hasOwnProperty.call(saved, 'downWickColor')) {
+      state.settings.downWickColor = state.settings.downBorderColor;
+    }
+    const down = state.settings.downColor.replace('#', '');
+    const luminance =
+      (0.2126 * parseInt(down.slice(0, 2), 16) +
+        0.7152 * parseInt(down.slice(2, 4), 16) +
+        0.0722 * parseInt(down.slice(4, 6), 16)) /
+      255;
+    if (luminance < 0.12 || state.settings.downColor === state.settings.upColor) {
+      state.settings.downColor = DEFAULT_SETTINGS.downColor;
+    }
+    for (const key of ['logScale', 'showGrid', 'live', 'borderVisible', 'wickVisible']) {
+      state.settings[key] = Boolean(state.settings[key]);
+    }
+    state.settings.chartShift = clampShift(state.settings.chartShift);
+    if (Object.prototype.hasOwnProperty.call(snapshot.settings, 'showVolume')) {
+      state.legacyShowVolume = Boolean(snapshot.settings.showVolume);
+      delete (state.settings as Record<string, unknown>).showVolume;
+    }
+  }
+
+  if (Array.isArray(snapshot.active)) {
+    state.active = snapshot.active
+      .filter(
+        (item) =>
+          item &&
+          item.id &&
+          typeof item.code === 'string' &&
+          (item.pane === 'overlay' || item.pane === 'separate'),
+      )
+      .map((item) => ({
+        ...item,
+        hidden: Boolean(item.hidden),
+        inputs: item.inputs && typeof item.inputs === 'object' ? item.inputs : {},
+      }));
+  }
+  // Built-in scripts ship with the app. Refresh their stored code so an
+  // indicator added in an earlier session picks up the current implementation.
+  for (const item of state.active) {
+    const source = BUILTIN_INDICATORS.find((entry) => entry.id === (item.sourceId || item.id));
+    if (!source) continue;
+    item.id = source.id;
+    item.sourceId = source.id;
+    item.name = source.name;
+    item.pane = source.pane;
+    item.code = source.code;
+    item.allowEmpty = source.allowEmpty;
+  }
+  if (state.legacyShowVolume && !state.active.some((item) => item.id === VOLUME_INDICATOR_ID)) {
+    state.active.unshift(createVolumeIndicator());
+  }
+  state.legacyShowVolume = false;
+  if (TABS.has(snapshot.tab)) state.tab = snapshot.tab;
+  if (Array.isArray(snapshot.watchlist)) {
+    state.watchlist = snapshot.watchlist
+      .filter((symbol) => typeof symbol === 'string' && SYMBOL_RE.test(symbol))
+      .slice(0, 15);
+  }
+  if (Array.isArray(snapshot.alerts)) {
+    state.alerts = snapshot.alerts
+      .filter((alert) => alert && SYMBOL_RE.test(String(alert.symbol || '')))
+      .map((alert) => ({
+        id: alert.id || uid(),
+        symbol: String(alert.symbol).toUpperCase(),
+        price: Number(alert.price) || 0,
+        direction: alert.direction === 'below' ? 'below' : 'above',
+        triggered: Boolean(alert.triggered),
+        createdAt: Number(alert.createdAt) || Date.now(),
+      }))
+      .slice(0, 30);
+  }
+  if (Array.isArray(snapshot.customs)) {
+    state.customs = snapshot.customs.filter((item) => item && item.id && typeof item.code === 'string');
+  }
+  if (snapshot.drawings && typeof snapshot.drawings === 'object' && !Array.isArray(snapshot.drawings)) {
+    state.drawings = snapshot.drawings;
+  }
+  return true;
+}
+
+function collectSnapshot() {
+  return {
+    savedAt: Date.now(),
+    symbol: state.symbol,
+    name: state.name,
+    instrument: state.instrument,
+    interval: state.interval,
+    range: state.range,
+    settings: state.settings,
+    active: state.active,
+    tab: state.tab,
+    watchlist: state.watchlist,
+    alerts: state.alerts,
+    customs: state.customs,
+    drawings: state.drawings,
+  };
+}
+
+function persistState() {
+  const snapshot = collectSnapshot();
+  try {
+    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(snapshot));
+  } catch {
+    /* storage may be unavailable */
+  }
+  clearTimeout(state.serverSaveTimer);
+  state.serverSaveTimer = setTimeout(() => {
+    fetch('/api/workspace', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(snapshot),
+    }).catch(() => {
+      /* keep the local copy */
+    });
+  }, 500);
+}
+
+const saveWorkspace = persistState;
+const saveCustoms = persistState;
+const saveDrawings = persistState;
+const saveWatchlist = persistState;
+
+async function loadPersistedState() {
+  const local = readLocalSnapshot();
+  let server = null;
+  try {
+    server = await fetchJSON('/api/workspace');
+  } catch {
+    server = null;
+  }
+  // The server copy is canonical while the app is online; localStorage is the
+  // fallback when the backend is unreachable. This stops an old browser
+  // snapshot from resurrecting a previous symbol or stale chart settings.
+  const chosen = server && Object.keys(server).length ? server : local;
+  return chosen ? applySnapshot(chosen) : false;
+}
+
+/* ------------------------------------------------------------------- data */
+
+function historyTtl() {
+  return INTRADAY.has(state.interval) ? 15000 : 60000;
+}
+
+function updateSymbolHeader() {
+  $('tv-symbol').textContent = state.symbol;
+  $('tv-symbol-sub').textContent = state.name || state.instrument?.name || '';
+}
+
+function applyHistory(data, { preserveView = false, fromCache = false } = {}) {
+  state.candles = data.candles;
+  state.dataMeta = data;
+  state.livePrice = null;
+  state.livePrevClose = null;
+  state.spot = null;
+  state.liveBarTime = data.candles.length ? data.candles[data.candles.length - 1][0] : null;
+  chart.setData(
+    data.candles,
+    {
+      ...data,
+      intervalLabel: intervalLabel(),
+      name: state.name,
+      exchange: state.instrument?.exchange || '',
+      type: state.instrument?.type || '',
+    },
+    { preserveView },
+  );
+  chart.setDrawings(state.drawings[drawingKey()] || []);
+  recomputeIndicators();
+  renderQuote();
+  renderSummary();
+  renderDataTable();
+  renderDetails();
+  checkAlerts();
+  const timing = data.cached || fromCache ? 'cache' : `${Math.round(Number(data.fetchMs) || 0)} ms`;
+  setStatus(`${data.candles.length} bars · ${intervalLabel()} · ${rangeLabel()} · ${timing}`);
+  autoLoadOverview();
+}
+
+async function loadData({ silent = false, preserveView = false, force = false } = {}) {
+  if (state.replay) endReplay(false);
+  const token = ++state.token;
+  const key = `${state.symbol}|${state.interval}|${state.range}`;
+  const cached = historyCache.get(key);
+  const isFresh = cached && Date.now() - cached.at < historyTtl();
+
+  if (!force && cached) {
+    hideMessage();
+    applyHistory(cached.data, { preserveView, fromCache: true });
+    if (isFresh) return;
+  } else if (!silent) {
+    setLoading(true);
+  }
+  hideMessage();
+
+  try {
+    const query = new URLSearchParams({
+      symbol: state.symbol,
+      interval: state.interval,
+      range: state.range,
+    });
+    const data = await fetchJSON(`/api/history?${query}`);
+    if (token !== state.token) return;
+    historyCache.set(key, { data, at: Date.now() });
+    if (historyCache.size > HISTORY_CACHE_LIMIT) {
+      historyCache.delete(historyCache.keys().next().value);
+    }
+    applyHistory(data, { preserveView: preserveView || Boolean(cached) });
+  } catch (error) {
+    if (token !== state.token) return;
+    if (!cached) {
+      state.candles = [];
+      state.dataMeta = null;
+      chart.setData([], {});
+      recomputeIndicators();
+      renderQuote();
+      renderSummary();
+      renderDataTable();
+      renderDetails();
+      showMessage(error.message, true);
+      setStatus('Unable to load data');
+    } else {
+      setStatus('Refresh failed · showing cached chart');
+    }
+  } finally {
+    if (token === state.token) setLoading(false);
+  }
+}
+
+async function autoLoadOverview(force = false) {
+  const symbol = state.symbol;
+  const hit = overviewCache.get(symbol);
+  if (!force && hit && Date.now() - hit.at < OVERVIEW_CACHE_TTL) {
+    state.overview = hit.data;
+    renderDetails();
+    return;
+  }
+  try {
+    const data = await fetchJSON(`/api/overview?symbol=${encodeURIComponent(symbol)}`);
+    if (state.symbol !== symbol) return;
+    overviewCache.set(symbol, { data, at: Date.now() });
+    state.overview = data;
+    if (data.name && (!state.instrument?.name || state.instrument.name === state.symbol)) {
+      state.name = data.name;
+    }
+    if (state.instrument) {
+      state.instrument = {
+        symbol,
+        name: data.name || state.instrument.name || state.name,
+        exchange: data.exchange || state.instrument.exchange || '',
+        type: data.type || state.instrument.type || '',
+      };
+    }
+    updateSymbolHeader();
+    renderDetails();
+  } catch {
+    /* the details card falls back to chart data */
+  }
+}
+
+function renderQuote() {
+  const priceElement = $('quote-price');
+  const changeElement = $('quote-change');
+  const nameElement = $('quote-name');
+  updateSymbolHeader();
+
+  if (!state.candles.length) {
+    priceElement.textContent = '—';
+    changeElement.textContent = '';
+    changeElement.className = 'quote-change';
+    nameElement.textContent = state.name || state.symbol;
+    return;
+  }
+
+  const last = state.candles[state.candles.length - 1];
+  const previous = state.candles[state.candles.length - 2] || last;
+  const price = Number.isFinite(state.livePrice) ? state.livePrice : last[4];
+  const base = Number.isFinite(state.livePrevClose) ? state.livePrevClose : previous[4];
+  const change = price - base;
+  const percent = base ? (change / base) * 100 : 0;
+  const sign = change >= 0 ? '+' : '';
+
+  priceElement.textContent = fmtNumber(price);
+  changeElement.textContent = `${sign}${fmtNumber(change)} (${sign}${percent.toFixed(2)}%)`;
+  changeElement.className = `quote-change ${change >= 0 ? 'up' : 'down'}`;
+
+  nameElement.textContent = [
+    state.name || state.symbol,
+    state.spot?.feed || state.instrument?.exchange,
+    state.instrument?.type,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+/* ----------------------------------------------------------------- details */
+
+function marketStatus() {
+  const spotState = String(state.spot?.marketState || '').toLowerCase();
+  if (spotState === 'open') return { open: true, label: 'Market open · live spot' };
+  if (spotState === 'closed') return { open: false, label: 'Market closed · last spot' };
+
+  const type = String(state.instrument?.type || '').toLowerCase();
+  const now = new Date();
+  if (type.includes('crypto')) return { open: true, label: 'Market open · 24/7' };
+
+  if (type.includes('stock') || type.includes('equity') || type.includes('etf') || type.includes('index')) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/New_York',
+        weekday: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(now);
+      const get = (name) => parts.find((part) => part.type === name)?.value || '';
+      const weekday = get('weekday');
+      const minutes = Number(get('hour')) * 60 + Number(get('minute'));
+      const open = !['Sat', 'Sun'].includes(weekday) && minutes >= 570 && minutes < 960;
+      return { open, label: open ? 'Market open' : 'Market closed' };
+    } catch {
+      return { open: false, label: 'Market hours in ET' };
+    }
+  }
+
+  const day = now.getUTCDay();
+  const hour = now.getUTCHours();
+  const open = !(day === 6 || (day === 5 && hour >= 22) || (day === 0 && hour < 22));
+  return { open, label: open ? 'Market open' : 'Market closed' };
+}
+
+function performanceFromCandles() {
+  if (!state.candles.length) return {};
+  const toMs = (value) => (value > 1e12 ? value : value * 1000);
+  const points = state.candles.map((candle) => [toMs(candle[0]), candle[4]]);
+  const last = points[points.length - 1][1];
+  const lastMs = points[points.length - 1][0];
+  const day = 86400000;
+  const baseAt = (cutoff) => {
+    let base = null;
+    for (const [time, close] of points) {
+      if (time <= cutoff) base = close;
+      else break;
+    }
+    return base;
+  };
+  const change = (cutoff) => {
+    const base = baseAt(cutoff);
+    return base ? (last / base - 1) * 100 : null;
+  };
+  const year = new Date(lastMs).getUTCFullYear();
+  return {
+    '1W': change(lastMs - 7 * day),
+    '1M': change(lastMs - 30 * day),
+    '3M': change(lastMs - 91 * day),
+    '6M': change(lastMs - 182 * day),
+    YTD: change(Date.UTC(year, 0, 1)),
+    '1Y': change(lastMs - 365 * day),
+  };
+}
+
+function fmtPerf(value) {
+  if (!Number.isFinite(value)) return '—';
+  return `${value >= 0 ? '+' : ''}${value.toFixed(2)}%`;
+}
+
+function renderDetails() {
+  if (!$('detail-symbol')) return;
+  const instrument = state.instrument || {};
+  const symbol = state.symbol;
+  $('detail-symbol').textContent = symbol;
+  $('detail-name').textContent = state.name || instrument.name || symbol;
+  $('detail-type').textContent = instrument.type || 'Instrument';
+  $('detail-avatar').textContent = symbol.replace(/[^A-Z0-9]/g, '').slice(0, 3) || symbol.slice(0, 3);
+
+  const status = marketStatus();
+  const badge = $('detail-badge');
+  badge.textContent = status.label;
+  badge.classList.toggle('open', status.open);
+
+  const last = state.candles[state.candles.length - 1];
+  const previous = state.candles[state.candles.length - 2];
+  const overview = state.overview?.symbol === symbol ? state.overview : null;
+  const stats = [];
+  if (last) {
+    stats.push(['Open', fmtNumber(last[1])]);
+    stats.push(['High', fmtNumber(last[2])]);
+    stats.push(['Low', fmtNumber(last[3])]);
+    stats.push([
+      'Prev close',
+      Number.isFinite(state.livePrevClose)
+        ? fmtNumber(state.livePrevClose)
+        : overview
+          ? fmtNumber(overview.previousClose)
+          : previous
+            ? fmtNumber(previous[4])
+            : '—',
+    ]);
+    stats.push(['Volume', formatCompact(last[5])]);
+  }
+  if (overview) {
+    stats.push(['52 wk high', fmtNumber(overview.high52)]);
+    stats.push(['52 wk low', fmtNumber(overview.low52)]);
+    stats.push(['Avg vol 30D', formatCompact(overview.avgVolume30)]);
+  }
+  $('detail-stats').innerHTML = stats
+    .map(
+      ([label, value]) =>
+        `<div class="tv-stat"><span>${escapeHtml(label)}</span><span>${escapeHtml(value)}</span></div>`,
+    )
+    .join('');
+
+  const performance = overview?.performance || performanceFromCandles();
+  const performanceOrder = ['1W', '1M', '3M', '6M', 'YTD', '1Y'];
+  $('detail-performance').innerHTML = performanceOrder
+    .map((label) => [label, performance[label]])
+    .map(([label, value]) => {
+      const dir = Number.isFinite(value) ? (value >= 0 ? 'up' : 'down') : '';
+      return `<div class="tv-perf-item ${dir}"><b>${escapeHtml(label)}</b><span>${fmtPerf(value)}</span></div>`;
+    })
+    .join('');
+
+  const summary = state.lastSummary;
+  if (summary) {
+    const bias = summary.bias || 'neutral';
+    $('detail-technicals').innerHTML = `
+      <div style="font-size:10px;color:#787b86">${summary.buys} buy · ${summary.sells} sell · ${summary.neutrals} neutral</div>
+      <span class="tv-tech-chip ${bias}">${escapeHtml(summary.label)}</span>
+      <button class="tv-tech-link" type="button" data-tech-tab="summary">More</button>`;
+  } else {
+    $('detail-technicals').innerHTML = '<span style="color:#787b86;font-size:10.5px">Load data to run technicals.</span>';
+  }
+}
+
+function updateClock() {
+  const timezone = state.dataMeta?.timezone || 'UTC';
+  let time = '—';
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: timezone,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date());
+    const get = (name) => parts.find((part) => part.type === name)?.value || '';
+    time = `${get('hour')}:${get('minute')}:${get('second')}`;
+  } catch {
+    time = new Date().toISOString().slice(11, 19);
+  }
+  $('tv-clock').textContent = time;
+  $('tv-tz').textContent = timezone.split('/').pop().replace(/_/g, ' ');
+}
+
+/* ------------------------------------------------------------------ alerts */
+
+function renderAlerts() {
+  const list = $('alert-list');
+  if (!list) return;
+  list.innerHTML = '';
+  if (!state.alerts.length) {
+    const empty = document.createElement('li');
+    empty.className = 'empty';
+    empty.textContent = 'No alerts yet. Create one with the Alert button.';
+    list.appendChild(empty);
+    return;
+  }
+  for (const alert of state.alerts) {
+    const row = document.createElement('li');
+    row.className = `alert-row${alert.triggered ? ' triggered' : ''}`;
+
+    const main = document.createElement('div');
+    main.className = 'alert-row-main';
+    const title = document.createElement('strong');
+    title.textContent = `${alert.symbol} ${alert.direction === 'above' ? '≥' : '≤'} ${fmtNumber(alert.price)}`;
+    const meta = document.createElement('span');
+    meta.textContent = alert.triggered ? 'Triggered' : 'Watching for a cross while this page is open';
+    main.append(title, meta);
+
+    const stateChip = document.createElement('span');
+    stateChip.className = `alert-state${alert.triggered ? ' on' : ''}`;
+    stateChip.textContent = alert.triggered ? 'Done' : 'Live';
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'icon-btn';
+    remove.title = 'Delete alert';
+    remove.textContent = '×';
+    remove.addEventListener('click', () => {
+      state.alerts = state.alerts.filter((item) => item.id !== alert.id);
+      saveWorkspace();
+      renderAlerts();
+    });
+
+    row.append(main, stateChip, remove);
+    list.appendChild(row);
+  }
+}
+
+function openAlertModal() {
+  const overlay = $('alert-modal');
+  overlay.hidden = false;
+  $('alert-symbol').textContent = state.symbol;
+  const last = state.candles[state.candles.length - 1];
+  $('alert-price').value = last ? Number(last[4].toFixed(chart.precision)) : '';
+  $('alert-price').focus();
+  $('alert-price').select();
+}
+
+function closeAlertModal() {
+  $('alert-modal').hidden = true;
+}
+
+function createAlert() {
+  const price = Number($('alert-price').value);
+  if (!Number.isFinite(price) || price <= 0) {
+    $('alert-price').focus();
+    return;
+  }
+  state.alerts.unshift({
+    id: uid(),
+    symbol: state.symbol,
+    price,
+    direction: $('alert-direction').value === 'below' ? 'below' : 'above',
+    triggered: false,
+    createdAt: Date.now(),
+  });
+  state.alerts = state.alerts.slice(0, 30);
+  saveWorkspace();
+  closeAlertModal();
+  renderAlerts();
+  selectTab('alerts');
+  try {
+    if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+  } catch {
+    /* notifications are optional */
+  }
+}
+
+function checkAlerts() {
+  const last = state.candles[state.candles.length - 1];
+  if (!last) return;
+  const price = last[4];
+  let fired = null;
+  for (const alert of state.alerts) {
+    if (alert.symbol !== state.symbol || alert.triggered) continue;
+    const hit = alert.direction === 'above' ? price >= alert.price : price <= alert.price;
+    if (hit) {
+      alert.triggered = true;
+      fired = fired || alert;
+    }
+  }
+  if (!fired) return;
+  saveWorkspace();
+  renderAlerts();
+  const text = `Alert: ${fired.symbol} ${fired.direction === 'above' ? 'crossed above' : 'crossed below'} ${fmtNumber(fired.price)}`;
+  showMessage(text);
+  setTimeout(() => {
+    if ($('chart-message').textContent === text) hideMessage();
+  }, 6000);
+  try {
+    if ('Notification' in window && Notification.permission === 'granted') {
+      new Notification('PyView alert', { body: text });
+    }
+  } catch {
+    /* notifications are optional */
+  }
+}
+
+/* ------------------------------------------------------------------ replay */
+
+function applyReplayFrame() {
+  const replay = state.replay;
+  if (!replay) return;
+  state.candles = replay.full.slice(0, replay.index + 1);
+  chart.setData(
+    state.candles,
+    {
+      ...replay.meta,
+      intervalLabel: intervalLabel(),
+      name: state.name,
+      exchange: state.instrument?.exchange || '',
+      type: state.instrument?.type || '',
+    },
+    { preserveView: false },
+  );
+  chart.setDrawings(state.drawings[drawingKey()] || []);
+  recomputeIndicators();
+  renderQuote();
+  renderSummary();
+  renderDataTable();
+  renderDetails();
+  $('replay-label').textContent = `Replay ${replay.index + 1}/${replay.full.length}`;
+  $('replay-play').textContent = replay.playing ? '⏸' : '▶';
+  setStatus(`Replay · ${intervalLabel()} · ${replay.index + 1}/${replay.full.length} bars`);
+}
+
+function startReplay() {
+  if (state.candles.length < 30) {
+    showMessage('Load more bars before starting a replay.');
+    return;
+  }
+  state.replay = {
+    full: state.candles.slice(),
+    meta: state.dataMeta,
+    index: Math.max(20, Math.floor(state.candles.length * 0.55)),
+    playing: false,
+    timer: null,
+  };
+  $('replay-bar').hidden = false;
+  applyReplayFrame();
+}
+
+function endReplay(restore = true) {
+  const replay = state.replay;
+  if (!replay) return;
+  clearInterval(replay.timer);
+  state.replay = null;
+  $('replay-bar').hidden = true;
+  $('replay-btn').classList.remove('active');
+  if (!restore) return;
+  state.candles = replay.full;
+  state.dataMeta = replay.meta;
+  chart.setData(
+    replay.full,
+    {
+      ...replay.meta,
+      intervalLabel: intervalLabel(),
+      name: state.name,
+      exchange: state.instrument?.exchange || '',
+      type: state.instrument?.type || '',
+    },
+    { preserveView: false },
+  );
+  chart.setDrawings(state.drawings[drawingKey()] || []);
+  recomputeIndicators();
+  renderQuote();
+  renderSummary();
+  renderDataTable();
+  renderDetails();
+  setStatus(`${replay.full.length} bars · ${intervalLabel()} · ${rangeLabel()}`);
+}
+
+function toggleReplayPlay() {
+  const replay = state.replay;
+  if (!replay) return;
+  if (replay.playing) {
+    clearInterval(replay.timer);
+    replay.playing = false;
+    applyReplayFrame();
+    return;
+  }
+  if (replay.index >= replay.full.length - 1) return;
+  replay.playing = true;
+  replay.timer = setInterval(() => {
+    if (!state.replay) return;
+    if (replay.index < replay.full.length - 1) {
+      replay.index += 1;
+      applyReplayFrame();
+    } else {
+      clearInterval(replay.timer);
+      replay.playing = false;
+      applyReplayFrame();
+    }
+  }, 650);
+  applyReplayFrame();
+}
+
+function stepReplay() {
+  const replay = state.replay;
+  if (!replay || replay.index >= replay.full.length - 1) return;
+  replay.index += 1;
+  applyReplayFrame();
+}
+
+/* ------------------------------------------------------------ undo / redo */
+
+function updateHistoryButtons() {
+  $('undo-btn').disabled = !state.undoStack.length;
+  $('redo-btn').disabled = !state.redoStack.length;
+}
+
+function undoDrawing() {
+  const entry = state.undoStack.pop();
+  if (!entry) return;
+  state.redoStack.push({ key: entry.key, list: state.drawings[entry.key] || [] });
+  state.applyingHistory = true;
+  state.drawings[entry.key] = entry.list;
+  if (entry.key === drawingKey()) chart.setDrawings(entry.list);
+  state.applyingHistory = false;
+  saveDrawings();
+  updateHistoryButtons();
+}
+
+function redoDrawing() {
+  const entry = state.redoStack.pop();
+  if (!entry) return;
+  state.undoStack.push({ key: entry.key, list: state.drawings[entry.key] || [] });
+  state.applyingHistory = true;
+  state.drawings[entry.key] = entry.list;
+  if (entry.key === drawingKey()) chart.setDrawings(entry.list);
+  state.applyingHistory = false;
+  saveDrawings();
+  updateHistoryButtons();
+}
+
+/* ---------------------------------------------------------------- toolbar */
+
+function renderIntervals() {
+  const container = $('interval-buttons');
+  container.innerHTML = '';
+  for (const interval of state.meta?.intervals || []) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `seg${interval.id === state.interval ? ' active' : ''}`;
+    button.textContent = interval.label;
+    button.addEventListener('click', () => selectInterval(interval.id));
+    container.appendChild(button);
+  }
+  $('interval-label').textContent = intervalLabel();
+  syncChartTypeUi();
+}
+
+function syncChartTypeUi() {
+  $('charttype-label').textContent = CHART_TYPE_LABELS[state.settings.chartType] || 'Candles';
+  for (const button of document.querySelectorAll('#charttype-menu [data-charttype]')) {
+    button.classList.toggle('active', button.dataset.charttype === state.settings.chartType);
+  }
+}
+
+function renderRanges() {
+  const spec = state.meta?.intervals.find((item) => item.id === state.interval);
+  const container = $('range-buttons');
+  container.innerHTML = '';
+  for (const range of spec?.ranges || []) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `seg${range.id === state.range ? ' active' : ''}`;
+    button.textContent = range.label;
+    button.addEventListener('click', () => selectRange(range.id));
+    container.appendChild(button);
+  }
+}
+
+function preferredRange(spec) {
+  for (const candidate of RANGE_PREFERENCE) {
+    if (spec.ranges.some((range) => range.id === candidate)) return candidate;
+  }
+  return spec.ranges[spec.ranges.length - 1]?.id;
+}
+
+function selectInterval(id) {
+  $('interval-menu').hidden = true;
+  if (state.interval === id) return;
+  const spec = state.meta?.intervals.find((item) => item.id === id);
+  if (!spec) return;
+  if (state.replay) endReplay(false);
+  state.interval = id;
+  if (!spec.ranges.some((range) => range.id === state.range)) {
+    state.range = preferredRange(spec);
+  }
+  renderIntervals();
+  renderRanges();
+  saveWorkspace();
+  setupLive();
+  loadData();
+}
+
+function selectRange(id) {
+  if (state.range === id) return;
+  if (state.replay) endReplay(false);
+  state.range = id;
+  renderRanges();
+  saveWorkspace();
+  loadData();
+}
+
+/* ------------------------------------------------------------- indicators */
+
+function createVolumeIndicator() {
+  const definition = BUILTIN_INDICATORS.find((item) => item.id === VOLUME_INDICATOR_ID);
+  return {
+    id: VOLUME_INDICATOR_ID,
+    sourceId: VOLUME_INDICATOR_ID,
+    name: definition?.name || 'Volume',
+    pane: definition?.pane || 'separate',
+    code: definition?.code || '',
+    allowEmpty: true,
+    inputs: {},
+    hidden: false,
+  };
+}
+
+function recomputeIndicators() {
+  state.errors = new Map();
+  state.results = [];
+  // Volume has its own chart strip, but it is enabled and persisted exactly
+  // like the other indicators (add / hide / remove from the list).
+  const volume = state.active.find((item) => item.id === VOLUME_INDICATOR_ID);
+  chart.setVolumeVisible(Boolean(volume && !volume.hidden));
+  if (!state.candles.length) {
+    chart.setIndicators([]);
+    renderActiveList();
+    return;
+  }
+  const data = candleColumns(state.candles);
+  const visible = [];
+  for (const definition of state.active) {
+    if (definition.id === VOLUME_INDICATOR_ID) continue;
+    const source = BUILTIN_INDICATORS.find(
+      (item) => item.id === (definition.sourceId || definition.id),
+    );
+    const result = runIndicator(
+      { ...definition, allowEmpty: definition.allowEmpty ?? source?.allowEmpty },
+      data,
+      definition.inputs || {},
+      { meta: state.dataMeta || {}, precision: chart.precision },
+    );
+    result.id = definition.id;
+    state.results.push(result);
+    if (!result.ok) {
+      state.errors.set(definition.id, result.error);
+      continue;
+    }
+    if (!definition.hidden) visible.push(result);
+  }
+  chart.setIndicators(visible);
+  renderActiveList();
+}
+
+function addIndicator(definition) {
+  if (state.active.some((item) => item.id === definition.id)) return;
+  state.active.push({
+    id: definition.id,
+    sourceId: definition.sourceId || definition.id,
+    name: definition.name,
+    pane: definition.pane,
+    code: definition.code,
+    allowEmpty: definition.allowEmpty,
+    inputs: {},
+    hidden: false,
+  });
+  saveWorkspace();
+  recomputeIndicators();
+  renderLibrary();
+  selectTab('indicators');
+}
+
+function removeIndicator(id) {
+  state.active = state.active.filter((item) => item.id !== id);
+  state.expanded.delete(id);
+  saveWorkspace();
+  recomputeIndicators();
+  renderLibrary();
+}
+
+function toggleIndicator(id) {
+  const definition = state.active.find((item) => item.id === id);
+  if (!definition) return;
+  definition.hidden = !definition.hidden;
+  saveWorkspace();
+  recomputeIndicators();
+}
+
+function setIndicatorInput(id, label, value, type = 'number') {
+  const definition = state.active.find((item) => item.id === id);
+  if (!definition) return;
+  definition.inputs = definition.inputs || {};
+  if (type === 'bool') definition.inputs[label] = Boolean(value);
+  else if (type === 'string') definition.inputs[label] = String(value);
+  else if (value === '' || !Number.isFinite(Number(value))) delete definition.inputs[label];
+  else definition.inputs[label] = Number(value);
+  saveWorkspace();
+  recomputeIndicators();
+}
+
+function renderActiveList() {
+  const list = $('active-list');
+  const hiddenCount = state.active.filter((item) => item.hidden).length;
+  $('active-count').textContent = `${state.active.length}${hiddenCount ? ` (${hiddenCount} hidden)` : ''}`;
+  list.innerHTML = '';
+
+  if (!state.active.length) {
+    const empty = document.createElement('li');
+    empty.className = 'empty';
+    empty.textContent = 'No indicators yet. Add one from the library.';
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const definition of state.active) {
+    const result = state.results.find((item) => item.id === definition.id);
+    const error = state.errors.get(definition.id);
+    const expanded = state.expanded.has(definition.id);
+    const item = document.createElement('li');
+    item.className = `active-item${error ? ' error' : ''}`;
+
+    const row = document.createElement('div');
+    row.className = 'active-row';
+
+    const main = document.createElement('div');
+    main.className = 'list-main';
+    const name = document.createElement('span');
+    name.className = 'list-name';
+    name.textContent = definition.name;
+    const meta = document.createElement('span');
+    meta.className = 'list-meta';
+    if (error) {
+      meta.textContent = error;
+      meta.style.color = '#ff8f8c';
+    } else {
+      meta.textContent = `${definition.pane === 'separate' ? 'Separate pane' : 'Price overlay'}${
+        definition.hidden ? ' · hidden' : ''
+      }`;
+    }
+    main.append(name, meta);
+    main.addEventListener('click', () => {
+      if (state.expanded.has(definition.id)) state.expanded.delete(definition.id);
+      else state.expanded.add(definition.id);
+      renderActiveList();
+    });
+
+    const controls = document.createElement('div');
+    controls.className = 'active-controls';
+
+    const visibility = document.createElement('button');
+    visibility.type = 'button';
+    visibility.className = `icon-btn tiny${definition.hidden ? '' : ' active'}`;
+    visibility.title = definition.hidden ? 'Show indicator' : 'Hide indicator';
+    visibility.textContent = definition.hidden ? '○' : '◉';
+    visibility.addEventListener('click', () => toggleIndicator(definition.id));
+
+    const settings = document.createElement('button');
+    settings.type = 'button';
+    settings.className = `icon-btn tiny${expanded ? ' active' : ''}`;
+    settings.title = 'Indicator settings';
+    settings.textContent = expanded ? '▾' : '▸';
+    settings.addEventListener('click', () => {
+      if (state.expanded.has(definition.id)) state.expanded.delete(definition.id);
+      else state.expanded.add(definition.id);
+      renderActiveList();
+    });
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'icon-btn tiny';
+    remove.title = 'Remove indicator';
+    remove.textContent = '×';
+    remove.addEventListener('click', () => removeIndicator(definition.id));
+
+    controls.append(visibility, settings, remove);
+    row.append(main, controls);
+    item.appendChild(row);
+
+    if (expanded) {
+      const grid = document.createElement('div');
+      grid.className = 'active-settings';
+      const inputs = result?.ok ? result.inputs : [];
+      if (!inputs.length) {
+        const note = document.createElement('div');
+        note.className = 'active-empty-settings';
+        note.textContent = 'This script has no editable inputs.';
+        grid.appendChild(note);
+      } else {
+        for (const schema of inputs) {
+          const label = document.createElement('label');
+          label.className = 'indicator-input';
+          const caption = document.createElement('span');
+          caption.textContent = schema.label;
+          const stored = definition.inputs?.[schema.label];
+
+          if (schema.type === 'bool') {
+            const input = document.createElement('input');
+            input.type = 'checkbox';
+            input.checked = Boolean(stored ?? schema.default);
+            input.addEventListener('change', () =>
+              setIndicatorInput(definition.id, schema.label, input.checked, 'bool'),
+            );
+            caption.prepend(input);
+            label.appendChild(caption);
+          } else if (schema.type === 'string') {
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.value = stored ?? schema.default ?? '';
+            input.addEventListener('change', () =>
+              setIndicatorInput(definition.id, schema.label, input.value, 'string'),
+            );
+            label.append(caption, input);
+          } else {
+            const input = document.createElement('input');
+            input.type = 'number';
+            input.step = 'any';
+            input.value = stored ?? schema.default ?? '';
+            input.addEventListener('change', () =>
+              setIndicatorInput(definition.id, schema.label, input.value),
+            );
+            label.append(caption, input);
+          }
+          grid.appendChild(label);
+        }
+      }
+      item.appendChild(grid);
+    }
+
+    list.appendChild(item);
+  }
+}
+
+function libraryEntries() {
+  return [
+    ...BUILTIN_INDICATORS.map((item) => ({ ...item, custom: false })),
+    ...state.customs.map((item) => ({ ...item, custom: true })),
+  ];
+}
+
+function renderLibrary() {
+  const list = $('library-list');
+  list.innerHTML = '';
+  for (const entry of libraryEntries()) {
+    const active = state.active.some((item) => item.id === entry.id);
+    const item = document.createElement('li');
+    item.className = 'list-item';
+
+    const main = document.createElement('div');
+    main.className = 'list-main';
+    const name = document.createElement('span');
+    name.className = 'list-name';
+    name.textContent = entry.name;
+    const meta = document.createElement('span');
+    meta.className = 'list-meta';
+    meta.textContent = `${entry.custom ? 'Custom script' : 'Built-in'} · ${
+      entry.pane === 'separate' ? 'separate pane' : 'on price'
+    }`;
+    main.append(name, meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'list-actions';
+
+    if (entry.custom) {
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'btn small ghost';
+      edit.textContent = 'Edit';
+      edit.addEventListener('click', () => openEditor(entry));
+      actions.appendChild(edit);
+
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'icon-btn';
+      remove.title = 'Delete script';
+      remove.textContent = '×';
+      remove.addEventListener('click', () => deleteCustom(entry));
+      actions.appendChild(remove);
+    }
+
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'btn small';
+    add.textContent = active ? 'Added' : 'Add';
+    add.disabled = active;
+    add.addEventListener('click', () => addIndicator(entry));
+    actions.appendChild(add);
+
+    item.append(main, actions);
+    list.appendChild(item);
+  }
+}
+
+function deleteCustom(entry) {
+  const inUse = state.active.some((item) => item.id === entry.id);
+  if (inUse && !window.confirm(`"${entry.name}" is on the chart. Remove it everywhere?`)) return;
+  state.customs = state.customs.filter((item) => item.id !== entry.id);
+  saveCustoms();
+  if (inUse) {
+    state.active = state.active.filter((item) => item.id !== entry.id);
+    saveWorkspace();
+    recomputeIndicators();
+  }
+  if (state.editingId === entry.id) closeEditor();
+  renderLibrary();
+}
+
+/* ----------------------------------------------------------------- editor */
+
+function updateEditorHighlight() {
+  const code = $('indicator-code').value;
+  $('code-highlight').innerHTML = highlightCode(code) || ' ';
+  const lineCount = code.split('\n').length;
+  const numbers = [];
+  for (let i = 1; i <= lineCount; i++) numbers.push(i);
+  $('line-numbers').textContent = numbers.join('\n');
+  syncEditorScroll();
+}
+
+function syncEditorScroll() {
+  const input = $('indicator-code');
+  const highlight = $('code-highlight');
+  highlight.scrollTop = input.scrollTop;
+  highlight.scrollLeft = input.scrollLeft;
+  $('line-numbers').scrollTop = input.scrollTop;
+}
+
+const TOKEN_RE =
+  /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(\b\d+(?:\.\d+)?\b)|(\b(?:const|let|var|function|return|if|else|for|while|true|false|null|new|throw|typeof|of|in|break|continue)\b)|(\b(?:candles|ta|input|plot|area|histogram|levels|hline|indicator|marker)\b)|(\b(?:sma|ema|wma|rma|rsi|stdev|bbands|macd|atr|adx|obv|highest|lowest|donchian|supertrend|vwap|stochastic|roc|change|crossover|crossunder|add|subtract|multiply|scale|last)\b)/g;
+
+function highlightCode(code) {
+  let html = '';
+  let lastIndex = 0;
+  TOKEN_RE.lastIndex = 0;
+  let match;
+  while ((match = TOKEN_RE.exec(code))) {
+    html += escapeHtml(code.slice(lastIndex, match.index));
+    const kind = match[1]
+      ? 'tok-com'
+      : match[2]
+        ? 'tok-str'
+        : match[3]
+          ? 'tok-num'
+          : match[4]
+            ? 'tok-kw'
+            : match[5]
+              ? 'tok-api'
+              : 'tok-fn';
+    html += `<span class="${kind}">${escapeHtml(match[0])}</span>`;
+    lastIndex = match.index + match[0].length;
+  }
+  html += escapeHtml(code.slice(lastIndex));
+  return html;
+}
+
+function openEditor(definition = null) {
+  state.editingId = definition?.id ?? null;
+  $('editor').classList.add('open');
+  $('editor-title').textContent = definition ? 'Edit script' : 'New script';
+  $('indicator-name').value = definition?.name ?? 'My indicator';
+  $('indicator-pane').value = definition?.pane === 'separate' ? 'separate' : 'overlay';
+  $('indicator-code').value = definition?.code ?? INDICATOR_TEMPLATE;
+  $('editor-error').hidden = true;
+  updateEditorHighlight();
+  $('editor').scrollIntoView({ block: 'nearest' });
+}
+
+function closeEditor() {
+  state.editingId = null;
+  $('editor').classList.remove('open');
+  $('editor-error').hidden = true;
+}
+
+function editorDefinition() {
+  return {
+    id: state.editingId || `custom:${uid()}`,
+    name: ($('indicator-name').value || 'Untitled indicator').trim(),
+    pane: $('indicator-pane').value === 'separate' ? 'separate' : 'overlay',
+    code: $('indicator-code').value,
+    inputs: {},
+  };
+}
+
+function showEditorError(message) {
+  const element = $('editor-error');
+  element.hidden = false;
+  element.textContent = message;
+}
+
+function applyEditor(saveToLibrary) {
+  if (!state.candles.length) {
+    showEditorError('Load chart data before running an indicator.');
+    return;
+  }
+  const definition = editorDefinition();
+  const result = runIndicator(definition, candleColumns(state.candles), definition.inputs || {}, {
+    meta: state.dataMeta || {},
+    precision: chart.precision,
+  });
+  if (!result.ok) {
+    showEditorError(result.error);
+    return;
+  }
+  $('editor-error').hidden = true;
+
+  if (saveToLibrary) {
+    const existing = state.customs.find((item) => item.id === definition.id);
+    const payload = {
+      id: definition.id,
+      name: definition.name,
+      pane: definition.pane,
+      code: definition.code,
+    };
+    if (existing) Object.assign(existing, payload);
+    else state.customs.push(payload);
+    state.editingId = definition.id;
+    saveCustoms();
+    renderLibrary();
+  } else if (!state.editingId) {
+    state.editingId = definition.id;
+  }
+
+  const index = state.active.findIndex((item) => item.id === definition.id);
+  const entry = {
+    id: definition.id,
+    sourceId: definition.id,
+    name: definition.name,
+    pane: definition.pane,
+    code: definition.code,
+    inputs: state.active[index]?.inputs || {},
+    hidden: state.active[index]?.hidden || false,
+  };
+  if (index >= 0) state.active[index] = entry;
+  else state.active.push(entry);
+
+  saveWorkspace();
+  recomputeIndicators();
+  renderLibrary();
+  setStatus(`Applied "${definition.name}"`);
+}
+
+function insertSnippet(text) {
+  const input = $('indicator-code');
+  const start = input.selectionStart;
+  const end = input.selectionEnd;
+  const before = input.value.slice(0, start);
+  const after = input.value.slice(end);
+  const prefix = before && !before.endsWith('\n') ? '\n' : '';
+  input.value = `${before}${prefix}${text}${after}`;
+  const cursor = start + prefix.length + text.length;
+  input.selectionStart = input.selectionEnd = cursor;
+  input.focus();
+  updateEditorHighlight();
+}
+
+const SNIPPETS = {
+  input: "const length = input.number('Length', 14)\n",
+  plot: "plot(ta.sma(candles.close, 20), { title: 'SMA 20', color: '#f2c14e', width: 2 })\n",
+  histogram: "histogram(ta.macd(candles.close).histogram, { title: 'Histogram' })\n",
+  levels: 'levels([30, 70])\n',
+  marker: "marker(candles.close.length - 1, { text: 'signal', color: '#26a69a', position: 'below' })\n",
+};
+
+/* ----------------------------------------------------------------- search */
+
+const SEARCH_GROUPS = {
+  currency: 'FOREX',
+  forex: 'FOREX',
+  commodity: 'COMMODITIES',
+  futures: 'COMMODITIES',
+  index: 'INDICES',
+  cryptocurrency: 'CRYPTO',
+  crypto: 'CRYPTO',
+  equity: 'STOCKS',
+  etf: 'STOCKS',
+};
+const GROUP_ORDER = ['FOREX', 'COMMODITIES', 'INDICES', 'CRYPTO', 'STOCKS', 'OTHER'];
+
+function groupFor(result) {
+  return SEARCH_GROUPS[String(result.type || '').toLowerCase()] || 'OTHER';
+}
+
+function openSearch() {
+  const overlay = $('search-overlay');
+  overlay.hidden = false;
+  const input = $('symbol-input');
+  input.value = '';
+  input.focus();
+  showPopular();
+}
+
+function closeSearch() {
+  $('search-overlay').hidden = true;
+  hideResults();
+}
+
+function setupSearch() {
+  const input = $('symbol-input');
+  const box = $('search-results');
+
+  input.addEventListener('input', () => {
+    clearTimeout(state.searchTimer);
+    const query = input.value.trim();
+    if (!query) {
+      showPopular();
+      return;
+    }
+    state.searchTimer = setTimeout(() => runSearch(query), 160);
+  });
+
+  input.addEventListener('focus', () => {
+    if (!input.value.trim()) showPopular();
+  });
+
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!state.searchResults.length) return;
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      state.searchIndex = (state.searchIndex + delta + state.searchResults.length) % state.searchResults.length;
+      highlightSearchItem();
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      if (!input.value.trim() && state.searchIndex < 0) return;
+      const selected = pickEnterResult();
+      if (selected) chooseSymbol(selected);
+      else submitTypedSymbol();
+    } else if (event.key === 'Escape') {
+      closeSearch();
+    }
+  });
+
+  $('search-overlay').addEventListener('mousedown', (event) => {
+    if (event.target === $('search-overlay')) closeSearch();
+  });
+
+  box.addEventListener('mousedown', (event) => {
+    const item = event.target.closest('.search-item');
+    if (!item) return;
+    event.preventDefault();
+    const result = state.searchResults[Number(item.dataset.index)];
+    if (result) chooseSymbol(result);
+  });
+}
+
+function pickEnterResult() {
+  if (state.searchIndex >= 0) return state.searchResults[state.searchIndex];
+  const typed = $('symbol-input').value.trim().toUpperCase();
+  if (!typed) return state.searchResults[0];
+  const exact = state.searchResults.find((result) => {
+    const symbol = String(result.symbol || '').toUpperCase();
+    return symbol === typed || symbol === `${typed}=X` || symbol.replace(/=X$/, '') === typed;
+  });
+  return exact || state.searchResults[0];
+}
+
+function showPopular() {
+  state.searchResults = (state.meta?.popular || []).map((item) => ({ ...item, type: item.type || '' }));
+  state.searchIndex = -1;
+  renderSearchResults(state.searchResults, 'Popular symbols');
+}
+
+async function runSearch(query) {
+  try {
+    const payload = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}`);
+    if ($('symbol-input').value.trim() !== query) return;
+    state.searchResults = payload.results || [];
+    state.searchIndex = -1;
+    renderSearchResults(state.searchResults, `No matches for “${query}”`);
+  } catch {
+    state.searchResults = [];
+    renderSearchResults([], 'Search unavailable');
+  }
+}
+
+function renderSearchResults(results, emptyText) {
+  const box = $('search-results');
+  box.innerHTML = '';
+  if (!results.length) {
+    const empty = document.createElement('div');
+    empty.className = 'search-empty';
+    empty.textContent = emptyText;
+    box.appendChild(empty);
+    box.hidden = false;
+    return;
+  }
+
+  const groups = new Map();
+  results.forEach((result, index) => {
+    const group = groupFor(result);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push({ result, index });
+  });
+
+  const typed = $('symbol-input').value.trim();
+  const ordered = GROUP_ORDER.filter((name) => groups.has(name));
+  if (typed) {
+    const firstIndex = (name) => Math.min(...groups.get(name).map((entry) => entry.index));
+    ordered.sort((a, b) => firstIndex(a) - firstIndex(b));
+  }
+
+  for (const name of ordered) {
+    const entries = groups.get(name);
+    const header = document.createElement('div');
+    header.className = 'search-group';
+    header.textContent = name;
+    box.appendChild(header);
+
+    for (const { result, index } of entries) {
+      const item = document.createElement('div');
+      item.className = 'search-item';
+      item.dataset.index = String(index);
+
+      const symbol = document.createElement('span');
+      symbol.className = 'search-symbol';
+      symbol.textContent = result.symbol;
+      if (String(result.symbol).toUpperCase() === state.symbol) symbol.textContent = `${result.symbol} ✓`;
+
+      const label = document.createElement('span');
+      label.className = 'search-name';
+      label.textContent = result.name || '';
+
+      const exchange = document.createElement('span');
+      exchange.className = 'search-exchange';
+      exchange.textContent = result.exchange || '';
+      if (result.type) {
+        const type = document.createElement('span');
+        type.className = 'search-type';
+        type.textContent = result.type;
+        exchange.appendChild(type);
+      }
+
+      item.append(symbol, label, exchange);
+      box.appendChild(item);
+    }
+  }
+  box.hidden = false;
+  box.scrollTop = 0;
+}
+
+function highlightSearchItem() {
+  const items = [...document.querySelectorAll('.search-item')];
+  items.forEach((item, index) => {
+    item.classList.toggle('active', index === state.searchIndex);
+    if (index === state.searchIndex) item.scrollIntoView({ block: 'nearest' });
+  });
+}
+
+function hideResults() {
+  $('search-results').hidden = true;
+  state.searchResults = [];
+  state.searchIndex = -1;
+}
+
+function submitTypedSymbol() {
+  const typed = $('symbol-input').value.trim().toUpperCase();
+  if (!SYMBOL_RE.test(typed)) {
+    showMessage('Enter a valid ticker symbol, e.g. AAPL, BTC-USD or ^GSPC.', true);
+    return;
+  }
+  chooseSymbol({ symbol: typed, name: typed });
+}
+
+function chooseSymbol(result) {
+  if (state.replay) endReplay(false);
+  state.symbol = String(result.symbol).toUpperCase();
+  state.name = result.name || state.symbol;
+  state.instrument = {
+    symbol: state.symbol,
+    name: state.name,
+    exchange: result.exchange || '',
+    type: result.type || '',
+  };
+  state.overview = null;
+  state.spot = null;
+  $('symbol-input').value = state.symbol;
+  closeSearch();
+  updateSymbolHeader();
+  saveWorkspace();
+  setupLive();
+  loadData();
+}
+
+/* ------------------------------------------------------------------- tabs */
+
+function selectTab(tab) {
+  state.tab = tab;
+  for (const button of document.querySelectorAll('.tab')) {
+    button.classList.toggle('active', button.dataset.tab === tab);
+  }
+  for (const pane of document.querySelectorAll('.tab-pane')) {
+    pane.classList.toggle('active', pane.dataset.pane === tab);
+  }
+  if (tab === 'data') renderDataTable();
+  if (tab === 'watchlist') {
+    renderWatchlist();
+    fetchQuotes();
+  }
+  if (tab === 'summary') renderSummary();
+  if (tab === 'alerts') renderAlerts();
+  saveWorkspace();
+}
+
+/* ---------------------------------------------------------------- summary */
+
+function computeSummary() {
+  if (!state.candles.length) return null;
+  const data = candleColumns(state.candles);
+  const close = data.close;
+  const price = lastValue(close);
+
+  const rsiValue = lastValue(ta.rsi(close, 14));
+  const macdResult = ta.macd(close, 12, 26, 9);
+  const macdLine = lastValue(macdResult.line);
+  const macdSignal = lastValue(macdResult.signal);
+  const stochResult = ta.stochastic(data.high, data.low, close, 14, 3, 3);
+  const stochValue = lastValue(stochResult.k);
+  const ema20 = lastValue(ta.ema(close, 20));
+  const sma20 = lastValue(ta.sma(close, 20));
+  const sma50 = lastValue(ta.sma(close, 50));
+  const sma200 = lastValue(ta.sma(close, 200));
+  const adxResult = ta.adx(data.high, data.low, close, 14);
+  const adxValue = lastValue(adxResult.adx);
+  const plusDI = lastValue(adxResult.plusDI);
+  const minusDI = lastValue(adxResult.minusDI);
+  const atrValue = lastValue(ta.atr(data.high, data.low, close, 14));
+
+  const rows = [];
+  const addRow = (label, value, signal) => rows.push({ label, value, signal });
+  const aboveSignal = (reference) =>
+    reference == null || price == null ? 'neutral' : price > reference ? 'buy' : 'sell';
+
+  addRow('RSI (14)', rsiValue == null ? '—' : rsiValue.toFixed(2), rsiValue == null ? 'neutral' : rsiValue < 30 ? 'buy' : rsiValue > 70 ? 'sell' : 'neutral');
+  addRow('Stochastic %K', stochValue == null ? '—' : stochValue.toFixed(2), stochValue == null ? 'neutral' : stochValue < 20 ? 'buy' : stochValue > 80 ? 'sell' : 'neutral');
+  addRow('MACD', macdLine == null ? '—' : macdLine.toFixed(3), macdLine == null || macdSignal == null ? 'neutral' : macdLine > macdSignal ? 'buy' : 'sell');
+  addRow('EMA (20)', ema20 == null ? '—' : fmtNumber(ema20), aboveSignal(ema20));
+  addRow('SMA (20)', sma20 == null ? '—' : fmtNumber(sma20), aboveSignal(sma20));
+  addRow('SMA (50)', sma50 == null ? '—' : fmtNumber(sma50), aboveSignal(sma50));
+  addRow('SMA (200)', sma200 == null ? '—' : fmtNumber(sma200), aboveSignal(sma200));
+  addRow('ADX (14)', adxValue == null ? '—' : adxValue.toFixed(2), adxValue == null || plusDI == null || minusDI == null ? 'neutral' : adxValue >= 25 ? (plusDI > minusDI ? 'buy' : 'sell') : 'neutral');
+
+  const buys = rows.filter((row) => row.signal === 'buy').length;
+  const sells = rows.filter((row) => row.signal === 'sell').length;
+  const neutrals = rows.length - buys - sells;
+  const score = buys - sells;
+
+  let label = 'Neutral';
+  let bias = 'neutral';
+  if (score >= 4) {
+    label = 'Strong buy';
+    bias = 'buy';
+  } else if (score >= 2) {
+    label = 'Buy';
+    bias = 'buy';
+  } else if (score <= -4) {
+    label = 'Strong sell';
+    bias = 'sell';
+  } else if (score <= -2) {
+    label = 'Sell';
+    bias = 'sell';
+  }
+
+  let high = -Infinity;
+  let low = Infinity;
+  let volumeSum = 0;
+  for (let i = 0; i < state.candles.length; i++) {
+    high = Math.max(high, state.candles[i][2]);
+    low = Math.min(low, state.candles[i][3]);
+    volumeSum += state.candles[i][5] || 0;
+  }
+  const first = state.candles[0][4];
+  const changePct = first ? ((price - first) / first) * 100 : 0;
+
+  return {
+    rows,
+    buys,
+    sells,
+    neutrals,
+    score,
+    label,
+    bias,
+    stats: {
+      'Period change': `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%`,
+      'Period high': fmtNumber(high),
+      'Period low': fmtNumber(low),
+      'Average volume': formatCompact(volumeSum / Math.max(1, state.candles.length)),
+      'ATR (14)': atrValue == null ? '—' : `${fmtNumber(atrValue)} (${((atrValue / price) * 100).toFixed(2)}%)`,
+      Bars: String(state.candles.length),
+      Timezone: state.dataMeta?.timezone || '—',
+      Interval: `${intervalLabel()} · ${rangeLabel()}`,
+    },
+  };
+}
+
+function renderSummary() {
+  const summary = computeSummary();
+  state.lastSummary = summary;
+  const rowsElement = $('summary-rows');
+  const statsElement = $('stats-grid');
+  const gauge = document.querySelector('.gauge');
+
+  if (!summary) {
+    $('summary-score').textContent = '—';
+    $('summary-signal').textContent = 'Waiting for data…';
+    $('summary-detail').textContent = 'Load a symbol to run the analysis.';
+    gauge.className = 'gauge';
+    rowsElement.innerHTML = '';
+    statsElement.innerHTML = '';
+    return;
+  }
+
+  $('summary-score').textContent = summary.score > 0 ? `+${summary.score}` : String(summary.score);
+  $('summary-signal').textContent = summary.label;
+  $('summary-detail').textContent = `${summary.buys} buy · ${summary.sells} sell · ${summary.neutrals} neutral`;
+  gauge.className = `gauge ${summary.bias}`;
+
+  rowsElement.innerHTML = summary.rows
+    .map(
+      (row) => `<div class="summary-row">
+        <span>${escapeHtml(row.label)}</span>
+        <span class="val">${escapeHtml(row.value)}</span>
+        <span class="signal-chip ${row.signal}">${row.signal}</span>
+      </div>`,
+    )
+    .join('');
+
+  statsElement.innerHTML = Object.entries(summary.stats)
+    .map(
+      ([label, value]) =>
+        `<div class="stat"><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`,
+    )
+    .join('');
+}
+
+/* -------------------------------------------------------------------- data */
+
+function renderDataTable() {
+  const body = $('data-body');
+  const count = $('data-count');
+  if (!state.candles.length) {
+    body.innerHTML = '';
+    count.textContent = '0';
+    $('data-note').textContent = 'No bars loaded.';
+    return;
+  }
+  const useTime = INTRADAY.has(state.interval);
+  const rows = state.candles.slice(-MAX_DATA_ROWS).reverse();
+  const html = rows
+    .map(([time, open, high, low, close, volume]) => {
+      const label = chart.formatCached(useTime ? 'full' : 'dayYear', time);
+      return `<tr>
+        <td>${escapeHtml(label)}</td>
+        <td>${fmtNumber(open)}</td>
+        <td>${fmtNumber(high)}</td>
+        <td>${fmtNumber(low)}</td>
+        <td class="${close >= open ? 'up-text' : 'down-text'}">${fmtNumber(close)}</td>
+        <td>${formatCompact(volume)}</td>
+      </tr>`;
+    })
+    .join('');
+  body.innerHTML = html;
+  count.textContent = String(state.candles.length);
+  $('data-note').textContent = `Latest ${rows.length} of ${state.candles.length} bars · ${
+    state.dataMeta?.timezone || ''
+  }`;
+}
+
+function exportCsv() {
+  if (!state.candles.length) return;
+  const lines = ['time_utc,open,high,low,close,volume'];
+  for (const [time, open, high, low, close, volume] of state.candles) {
+    lines.push(`${new Date(time).toISOString()},${open},${high},${low},${close},${volume}`);
+  }
+  downloadBlob(lines.join('\n'), `${state.symbol}-${state.interval}.csv`, 'text/csv;charset=utf-8');
+}
+
+/* --------------------------------------------------------------- watchlist */
+
+function renderWatchlist() {
+  const list = $('watchlist-list');
+  list.innerHTML = '';
+  if (!state.watchlist.length) {
+    const empty = document.createElement('li');
+    empty.className = 'empty';
+    empty.textContent = 'Add symbols to follow their quotes.';
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const symbol of state.watchlist) {
+    const quote = state.quotes.get(symbol);
+    const item = document.createElement('li');
+    item.className = 'list-item watchlist-row';
+    item.title = `Load ${symbol}`;
+
+    const main = document.createElement('div');
+    main.className = 'list-main';
+    const head = document.createElement('div');
+    head.className = 'watch-head';
+    const name = document.createElement('span');
+    name.className = 'watch-symbol';
+    name.textContent = symbol;
+    head.appendChild(name);
+    const meta = document.createElement('span');
+    meta.className = 'list-meta';
+    meta.textContent = symbol === state.symbol ? 'On chart' : '';
+    main.append(head, meta);
+
+    const price = document.createElement('span');
+    price.className = 'watch-price';
+    price.textContent = quote ? formatWatchPrice(quote.price) : '—';
+
+    const change = document.createElement('span');
+    change.className = `watch-change ${quote ? (quote.change >= 0 ? 'up' : 'down') : ''}`;
+    change.textContent = quote
+      ? `${quote.change >= 0 ? '+' : ''}${quote.changePct.toFixed(2)}%`
+      : '';
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'icon-btn tiny';
+    remove.title = 'Remove from watchlist';
+    remove.textContent = '×';
+    remove.addEventListener('click', (event) => {
+      event.stopPropagation();
+      state.watchlist = state.watchlist.filter((item) => item !== symbol);
+      saveWatchlist();
+      renderWatchlist();
+    });
+
+    if (!quote) {
+      main.title = 'Quote pending';
+    }
+    item.append(main, price, change, remove);
+    item.addEventListener('click', () => {
+      const result = state.meta?.popular.find((entry) => entry.symbol === symbol) || {
+        symbol,
+        name: symbol,
+      };
+      chooseSymbol(result);
+    });
+    list.appendChild(item);
+  }
+}
+
+async function fetchQuotes() {
+  const symbols = state.watchlist.slice(0, 15);
+  if (!symbols.length) return;
+  try {
+    const payload = await fetchJSON(`/api/quotes?symbols=${encodeURIComponent(symbols.join(','))}`);
+    for (const quote of payload.results || []) state.quotes.set(quote.symbol, quote);
+    renderWatchlist();
+  } catch {
+    /* quotes are best-effort */
+  }
+}
+
+function addWatchSymbol() {
+  const input = $('watchlist-input');
+  const symbol = input.value.trim().toUpperCase();
+  if (!SYMBOL_RE.test(symbol)) return;
+  if (!state.watchlist.includes(symbol)) {
+    state.watchlist.push(symbol);
+    saveWatchlist();
+  }
+  input.value = '';
+  renderWatchlist();
+  fetchQuotes();
+}
+
+/* ----------------------------------------------------------------- settings */
+
+function chartOptionsFromSettings() {
+  return {
+    chartType: state.settings.chartType,
+    logScale: state.settings.logScale,
+    showGrid: state.settings.showGrid,
+    background: state.settings.background,
+    gridColor: state.settings.gridColor,
+    upColor: state.settings.upColor,
+    downColor: state.settings.downColor,
+    upBorderColor: state.settings.upBorderColor,
+    downBorderColor: state.settings.downBorderColor,
+    upWickColor: state.settings.upWickColor,
+    downWickColor: state.settings.downWickColor,
+    borderVisible: state.settings.borderVisible,
+    wickVisible: state.settings.wickVisible,
+    lineColor: state.settings.lineColor,
+  };
+}
+
+function syncSettingsUi() {
+  $('set-chart-type').value = state.settings.chartType;
+  $('set-background').value = state.settings.background;
+  $('set-grid-color').value = state.settings.gridColor;
+  $('set-up-color').value = state.settings.upColor;
+  $('set-down-color').value = state.settings.downColor;
+  $('set-up-border-color').value = state.settings.upBorderColor;
+  $('set-down-border-color').value = state.settings.downBorderColor;
+  $('set-up-wick-color').value = state.settings.upWickColor;
+  $('set-down-wick-color').value = state.settings.downWickColor;
+  $('set-border-visible').checked = state.settings.borderVisible;
+  $('set-wick-visible').checked = state.settings.wickVisible;
+  $('set-line-color').value = state.settings.lineColor;
+  $('set-grid').checked = state.settings.showGrid;
+  $('set-log').checked = state.settings.logScale;
+  $('set-live').checked = state.settings.live;
+  $('set-chart-shift').value = String(state.settings.chartShift);
+  $('live-toggle').classList.toggle('on', state.settings.live);
+}
+
+function updateSetting(key, value) {
+  state.settings[key] = value;
+  chart.setOptions(chartOptionsFromSettings());
+  if (key === 'chartShift') chart.setChartShift(value);
+  if (key === 'live') setupLive();
+  syncSettingsUi();
+  syncChartTypeUi();
+  saveWorkspace();
+}
+
+function mergeLiveBars(bars) {
+  if (!Array.isArray(bars) || !bars.length) return false;
+  const rows = state.candles;
+  let changed = false;
+  for (const row of bars) {
+    if (!Array.isArray(row) || row.length < 5) continue;
+    const last = rows.length - 1;
+    if (last >= 0 && row[0] === rows[last][0]) {
+      rows[last] = row;
+      changed = true;
+    } else if (last < 0 || row[0] > rows[last][0]) {
+      rows.push(row);
+      changed = true;
+    } else {
+      for (let i = Math.max(0, last - 24); i <= last; i++) {
+        if (rows[i][0] === row[0]) {
+          rows[i] = row;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+function closeSpotStream() {
+  if (state.spotStream) {
+    state.spotStream.close();
+    state.spotStream = null;
+  }
+}
+
+function spotStatusLabel(tick) {
+  const closed = String(tick.marketState || '').toLowerCase() === 'closed' || tick.stale;
+  if (closed) return 'spot · market closed';
+  const age = Number(tick.ageMs);
+  if (!Number.isFinite(age) || age < 1500) return 'spot · live';
+  return `spot · ${(age / 1000).toFixed(1)}s`;
+}
+
+function renderSpotStatus(tick) {
+  setStatus(
+    `${state.candles.length} bars · ${intervalLabel()} · ${rangeLabel()} · ${spotStatusLabel(tick)}`,
+  );
+  const status = $('status');
+  status.title = [tick.feed, tick.source, tick.bid ? `bid ${tick.bid}` : '', tick.ask ? `ask ${tick.ask}` : '']
+    .filter(Boolean)
+    .join(' · ');
+}
+
+function syncLatestCandle(price, timestamp) {
+  const last = state.candles[state.candles.length - 1];
+  if (!last) return;
+  const time = Number(timestamp);
+  if (Number.isFinite(time) && time < last[0]) return;
+  last[4] = price;
+  last[2] = Math.max(last[2], price);
+  last[3] = Math.min(last[3], price);
+}
+
+function applySpotTick(tick) {
+  if (!tick || state.replay) return;
+  if (String(tick.symbol).toUpperCase() !== state.symbol) return;
+  const price = Number(tick.price);
+  if (!Number.isFinite(price)) return;
+
+  state.spot = tick;
+  state.livePrice = price;
+  syncLatestCandle(price, tick.timestamp);
+  const previous = Number(tick.previousClose);
+  if (Number.isFinite(previous)) {
+    const previousChanged = previous !== state.livePrevClose;
+    state.livePrevClose = previous;
+    if (previousChanged) renderDetails();
+  }
+  chart.updateSpot(price, Number(tick.timestamp) || null);
+  renderQuote();
+  renderSpotStatus(tick);
+  checkAlerts();
+}
+
+function setupSpotStream() {
+  closeSpotStream();
+  if (!state.settings.live || state.replay) return;
+  if (typeof EventSource === 'undefined') return;
+  const symbol = state.symbol;
+  const source = new EventSource(`/api/stream?symbol=${encodeURIComponent(symbol)}`);
+  state.spotStream = source;
+  source.onmessage = (event) => {
+    if (state.spotStream !== source) return;
+    try {
+      applySpotTick(JSON.parse(event.data));
+    } catch {
+      /* malformed frame: keep the stream alive */
+    }
+  };
+  source.addEventListener('unsupported', () => {
+    source.close();
+    if (state.spotStream === source) state.spotStream = null;
+  });
+}
+
+function applyLiveTick(data) {
+  if (!data || String(data.symbol).toUpperCase() !== state.symbol) return;
+  const bars = data.liveInterval === state.interval ? data.bars || [] : [];
+  const changed = mergeLiveBars(bars);
+  const price = Number(data.price);
+  // A poll can finish just after a newer SSE tick. Never let the older HTTP
+  // snapshot move the last price or close backwards; the stream wins.
+  const streamNewer =
+    state.spot &&
+    data.spot &&
+    Number(state.spot.timestamp) > Number(data.spot.timestamp);
+  chart.updateLive(bars, Number.isFinite(price) && !streamNewer ? price : null);
+  if (Number.isFinite(price) && !streamNewer) {
+    state.livePrice = price;
+    if (data.spot) state.spot = data.spot;
+    const previousClose = Number(data.previousClose) || null;
+    const previousChanged = previousClose !== state.livePrevClose;
+    state.livePrevClose = previousClose;
+    renderQuote();
+    if (previousChanged) renderDetails();
+  }
+  if (state.spot && Number.isFinite(state.livePrice)) {
+    syncLatestCandle(state.livePrice, state.spot.timestamp);
+    chart.updateSpot(state.livePrice, Number(state.spot.timestamp) || null);
+  }
+  const lastTime = state.candles.length ? state.candles[state.candles.length - 1][0] : null;
+  if (changed && lastTime !== state.liveBarTime) {
+    state.liveBarTime = lastTime;
+    recomputeIndicators();
+    renderDataTable();
+  }
+  if (data.spot) {
+    renderSpotStatus(data.spot);
+  } else {
+    const age = Number(data.ageMs) || 0;
+    setStatus(
+      `${state.candles.length} bars · ${intervalLabel()} · ${rangeLabel()} · live ${age < 1500 ? 'now' : `${(age / 1000).toFixed(1)}s`}`,
+    );
+  }
+}
+
+async function pollLive() {
+  if (state.liveInFlight || state.replay || !state.settings.live) return;
+  state.liveInFlight = true;
+  const symbol = state.symbol;
+  try {
+    const data = await fetchJSON(
+      `/api/live?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(state.interval)}`,
+    );
+    if (state.symbol === symbol) applyLiveTick(data);
+    if (Date.now() - state.lastRefreshAt > 60000) {
+      state.lastRefreshAt = Date.now();
+      loadData({ silent: true, preserveView: true });
+    }
+  } catch {
+    /* the tape retries on the next frame */
+  } finally {
+    state.liveInFlight = false;
+  }
+}
+
+function setupLive() {
+  if (state.liveTimer) {
+    clearInterval(state.liveTimer);
+    state.liveTimer = null;
+  }
+  $('live-toggle').classList.toggle('on', state.settings.live);
+  $('set-live').checked = state.settings.live;
+  if (!state.settings.live) {
+    closeSpotStream();
+    state.spot = null;
+    return;
+  }
+  setupSpotStream();
+  state.lastRefreshAt = Date.now();
+  const period = INTRADAY.has(state.interval) ? 250 : 1500;
+  state.liveTimer = setInterval(() => {
+    if (document.hidden || state.replay) return;
+    pollLive();
+  }, period);
+  pollLive();
+}
+
+/* -------------------------------------------------------------------- tools */
+
+function setupTools() {
+  for (const button of document.querySelectorAll('#draw-tools .tool[data-tool]')) {
+    button.addEventListener('click', () => chart.setTool(button.dataset.tool));
+  }
+  $('clear-drawings').addEventListener('click', () => chart.clearDrawings());
+  $('settings-clear-drawings').addEventListener('click', () => chart.clearDrawings());
+}
+
+function setActiveToolButton(tool) {
+  for (const button of document.querySelectorAll('#draw-tools .tool[data-tool]')) {
+    button.classList.toggle('active', button.dataset.tool === tool);
+  }
+}
+
+/* -------------------------------------------------------------------- setup */
+
+function openPanel(tab) {
+  document.body.classList.add('panel-open');
+  if (tab) selectTab(tab);
+}
+
+function setupPanel() {
+  $('toggle-panel').addEventListener('click', () => {
+    document.body.classList.toggle('panel-open');
+  });
+  $('close-panel').addEventListener('click', () => {
+    document.body.classList.remove('panel-open');
+  });
+  $('open-search').addEventListener('click', openSearch);
+  $('quick-search').addEventListener('click', openSearch);
+  $('open-indicators').addEventListener('click', () => openPanel('indicators'));
+  $('open-settings').addEventListener('click', () => openPanel('settings'));
+  $('open-alert').addEventListener('click', openAlertModal);
+  $('new-alert').addEventListener('click', openAlertModal);
+  $('close-alert').addEventListener('click', closeAlertModal);
+  $('create-alert').addEventListener('click', createAlert);
+  $('alert-modal').addEventListener('mousedown', (event) => {
+    if (event.target === $('alert-modal')) closeAlertModal();
+  });
+
+  $('interval-btn').addEventListener('click', (event) => {
+    event.stopPropagation();
+    $('charttype-menu').hidden = true;
+    $('interval-menu').hidden = !$('interval-menu').hidden;
+  });
+  $('charttype-btn').addEventListener('click', (event) => {
+    event.stopPropagation();
+    $('interval-menu').hidden = true;
+    $('charttype-menu').hidden = !$('charttype-menu').hidden;
+  });
+  for (const button of document.querySelectorAll('#charttype-menu [data-charttype]')) {
+    button.addEventListener('click', () => {
+      updateSetting('chartType', button.dataset.charttype);
+      $('charttype-menu').hidden = true;
+      syncChartTypeUi();
+    });
+  }
+  document.addEventListener('click', (event) => {
+    if (!event.target.closest('.tv-menu-wrap')) {
+      $('interval-menu').hidden = true;
+      $('charttype-menu').hidden = true;
+    }
+  });
+
+  $('undo-btn').addEventListener('click', undoDrawing);
+  $('redo-btn').addEventListener('click', redoDrawing);
+  $('replay-btn').addEventListener('click', () => {
+    if (state.replay) {
+      endReplay(true);
+    } else {
+      startReplay();
+    }
+    $('replay-btn').classList.toggle('active', Boolean(state.replay));
+  });
+  $('replay-play').addEventListener('click', toggleReplayPlay);
+  $('replay-step').addEventListener('click', stepReplay);
+  $('replay-exit').addEventListener('click', () => endReplay(true));
+
+  $('fullscreen').addEventListener('click', async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await document.documentElement.requestFullscreen();
+    } catch {
+      /* fullscreen can be blocked by the browser */
+    }
+  });
+
+  $('zoom-in').addEventListener('click', () => chart.zoomBy(0.75));
+  $('zoom-out').addEventListener('click', () => chart.zoomBy(1.33));
+  $('scroll-left').addEventListener('click', () => chart.scrollBy(-1));
+  $('scroll-right').addEventListener('click', () => chart.scrollBy(1));
+
+  $('detail-technicals').addEventListener('click', (event) => {
+    if (event.target.closest('[data-tech-tab]')) openPanel(event.target.closest('[data-tech-tab]').dataset.techTab);
+  });
+
+  $('new-indicator').addEventListener('click', () => {
+    openPanel('indicators');
+    openEditor(null);
+  });
+  $('close-editor').addEventListener('click', closeEditor);
+  $('run-indicator').addEventListener('click', () => applyEditor(false));
+  $('save-indicator').addEventListener('click', () => applyEditor(true));
+  $('refresh').addEventListener('click', () => loadData());
+  $('live-toggle').addEventListener('click', () => updateSetting('live', !state.settings.live));
+  $('export-csv').addEventListener('click', exportCsv);
+
+  for (const button of document.querySelectorAll('.tab')) {
+    button.addEventListener('click', () => selectTab(button.dataset.tab));
+  }
+
+  for (const button of document.querySelectorAll('.snippet')) {
+    button.addEventListener('click', () => {
+      const text = SNIPPETS[button.dataset.snippet];
+      if (text) insertSnippet(text);
+    });
+  }
+
+  $('snapshot').addEventListener('click', () => {
+    try {
+      const url = chart.snapshot();
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `${state.symbol}-${state.interval}.png`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    } catch {
+      showMessage('Could not export the chart image.', true);
+    }
+  });
+
+  $('watchlist-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    addWatchSymbol();
+  });
+
+  $('set-chart-type').addEventListener('change', (event) => updateSetting('chartType', event.target.value));
+  $('set-background').addEventListener('input', (event) => updateSetting('background', event.target.value));
+  $('set-grid-color').addEventListener('input', (event) => updateSetting('gridColor', event.target.value));
+  $('set-up-color').addEventListener('input', (event) => updateSetting('upColor', event.target.value));
+  $('set-down-color').addEventListener('input', (event) => updateSetting('downColor', event.target.value));
+  $('set-up-border-color').addEventListener('input', (event) => updateSetting('upBorderColor', event.target.value));
+  $('set-down-border-color').addEventListener('input', (event) => updateSetting('downBorderColor', event.target.value));
+  $('set-up-wick-color').addEventListener('input', (event) => updateSetting('upWickColor', event.target.value));
+  $('set-down-wick-color').addEventListener('input', (event) => updateSetting('downWickColor', event.target.value));
+  $('set-border-visible').addEventListener('change', (event) => updateSetting('borderVisible', event.target.checked));
+  $('set-wick-visible').addEventListener('change', (event) => updateSetting('wickVisible', event.target.checked));
+  $('set-line-color').addEventListener('input', (event) => updateSetting('lineColor', event.target.value));
+  $('set-grid').addEventListener('change', (event) => updateSetting('showGrid', event.target.checked));
+  $('set-log').addEventListener('change', (event) => updateSetting('logScale', event.target.checked));
+  $('set-live').addEventListener('change', (event) => updateSetting('live', event.target.checked));
+  $('set-chart-shift').addEventListener('change', (event) =>
+    updateSetting('chartShift', clampShift(event.target.value)),
+  );
+  $('reset-view').addEventListener('click', () => chart.resetView());
+  $('settings-reset-scale').addEventListener('click', () => chart.resetPriceScale());
+}
+
+function setupEditor() {
+  const input = $('indicator-code');
+  input.addEventListener('input', updateEditorHighlight);
+  input.addEventListener('scroll', syncEditorScroll);
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      const start = input.selectionStart;
+      const end = input.selectionEnd;
+      input.value = `${input.value.slice(0, start)}  ${input.value.slice(end)}`;
+      input.selectionStart = input.selectionEnd = start + 2;
+      updateEditorHighlight();
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault();
+      applyEditor(false);
+    }
+  });
+}
+
+function setupKeyboard() {
+  document.addEventListener('keydown', (event) => {
+    const tag = document.activeElement?.tagName;
+    const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    const mod = event.metaKey || event.ctrlKey;
+
+    if (mod && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      openSearch();
+      return;
+    }
+    if (event.key === '/' && !typing) {
+      event.preventDefault();
+      openSearch();
+    }
+    if (mod && event.key.toLowerCase() === 'z' && !typing) {
+      event.preventDefault();
+      if (event.shiftKey) redoDrawing();
+      else undoDrawing();
+    }
+    if (mod && event.key.toLowerCase() === 'y' && !typing) {
+      event.preventDefault();
+      redoDrawing();
+    }
+    if (event.key === 'Escape') {
+      chart.cancelAction();
+      closeSearch();
+      closeAlertModal();
+      $('interval-menu').hidden = true;
+      $('charttype-menu').hidden = true;
+    }
+    if ((event.key === 'Delete' || event.key === 'Backspace') && !typing) {
+      if (chart.selectedId) {
+        event.preventDefault();
+        chart.deleteSelected();
+      }
+    }
+  });
+}
+
+function setupChartCallbacks() {
+  chart.onRenderStats = (stats) => {
+    state.renderStats = stats;
+    renderStatus();
+  };
+  chart.onDrawingsChange = (drawings) => {
+    const key = drawingKey();
+    const previous = state.drawings[key] || [];
+    if (!state.applyingHistory && JSON.stringify(previous) !== JSON.stringify(drawings)) {
+      state.undoStack.push({ key, list: previous });
+      if (state.undoStack.length > 40) state.undoStack.shift();
+      state.redoStack = [];
+    }
+    state.drawings[key] = drawings;
+    saveDrawings();
+    updateHistoryButtons();
+  };
+  chart.onToolChange = (tool) => setActiveToolButton(tool);
+}
+
+async function boot() {
+  // Test hook: headless checks read the live view and run any built-in indicator
+  // against the loaded candles instead of guessing from pixels.
+  globalThis.__pyview = {
+    chart,
+    state,
+    listBuiltins: () =>
+      BUILTIN_INDICATORS.map((entry) => ({ id: entry.id, name: entry.name, pane: entry.pane })),
+    runBuiltin: (id: string) => {
+      const definition = BUILTIN_INDICATORS.find((entry) => entry.id === id);
+      if (!definition) return { ok: false, error: 'unknown indicator: ' + id };
+      return runIndicator(definition, candleColumns(state.candles), {}, {
+        meta: state.dataMeta,
+        precision: chart.precision,
+      });
+    },
+  };
+  initFactory();
+  setupChartCallbacks();
+  setupSearch();
+  setupPanel();
+  setupEditor();
+  setupKeyboard();
+  setupTools();
+  setupEditorDefaults();
+
+  try {
+    state.meta = await fetchJSON('/api/meta');
+  } catch (error) {
+    showMessage(`Cannot reach the server: ${error.message}`, true);
+    setStatus('Offline');
+    return;
+  }
+
+  await loadPersistedState();
+  if (!state.active.length) {
+    for (const id of [VOLUME_INDICATOR_ID, 'builtin:sessions', 'builtin:liquidity']) {
+      const definition = BUILTIN_INDICATORS.find((item) => item.id === id);
+      if (!definition) continue;
+      state.active.push({
+        id: definition.id,
+        sourceId: definition.id,
+        name: definition.name,
+        pane: definition.pane,
+        code: definition.code,
+        allowEmpty: definition.allowEmpty,
+        inputs: {},
+        hidden: false,
+      });
+    }
+  }
+
+  chart.setOptions(chartOptionsFromSettings());
+  chart.setChartShift(state.settings.chartShift);
+  $('symbol-input').value = state.symbol;
+  updateSymbolHeader();
+  renderIntervals();
+  renderRanges();
+  renderLibrary();
+  renderActiveList();
+  renderWatchlist();
+  renderAlerts();
+  renderSummary();
+  renderDataTable();
+  renderDetails();
+  syncSettingsUi();
+  syncChartTypeUi();
+  updateHistoryButtons();
+  setupLive();
+  updateClock();
+  state.clockTimer = setInterval(updateClock, 1000);
+  selectTab(state.tab);
+
+  state.quoteTimer = setInterval(() => {
+    if (!document.hidden) fetchQuotes();
+  }, 5000);
+
+  await loadData();
+  fetchQuotes();
+}
+
+function setupEditorDefaults() {
+  $('indicator-code').value = INDICATOR_TEMPLATE;
+  updateEditorHighlight();
+  $('indicator-name').value = 'My indicator';
+}
+
+boot();

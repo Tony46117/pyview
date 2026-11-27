@@ -1,0 +1,1611 @@
+"""PyView - a TradingView-style charting app backed by yfinance history and
+Biquote MT5 spot ticks.
+
+Run with:  python app.py   (serves on http://localhost:5000)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pandas as pd
+import requests
+import yfinance as yf
+from flask import Flask, Response, jsonify, request, stream_with_context
+from urllib.parse import urlencode
+
+try:  # yfinance ships curl_cffi; it also avoids Yahoo's 429 for plain requests
+    from curl_cffi import requests as http_client
+    HTTP_IMPERSONATE = "chrome"
+except Exception:  # pragma: no cover - plain requests still works most days
+    http_client = requests
+    HTTP_IMPERSONATE = None
+
+
+def http_get_json(url, params=None, timeout=7):
+    if HTTP_IMPERSONATE:
+        response = http_client.get(
+            url, params=params, impersonate=HTTP_IMPERSONATE, timeout=timeout
+        )
+    else:
+        response = http_client.get(url, params=params, headers=YAHOO_HEADERS, timeout=timeout)
+    response.raise_for_status()
+    return response.json()
+
+app = Flask(__name__, static_folder="static", static_url_path="/static")
+
+PROJECT_DIR = Path(__file__).resolve().parent
+DATA_DIR = PROJECT_DIR / "data"
+DATA_DIR.mkdir(exist_ok=True)
+
+
+@app.after_request
+def add_cache_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if request.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "public, max-age=300"
+    elif request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+WORKSPACE_PATH = Path(__file__).with_name("workspace.json")
+_workspace_lock = threading.Lock()
+
+PORT = int(os.environ.get("PYVIEW_DATA_PORT", "5000"))
+INTRADAY_CACHE_TTL = 90
+DAILY_CACHE_TTL = 600
+QUOTE_CACHE_TTL = 5
+OVERVIEW_CACHE_TTL = 300
+SEARCH_CACHE_TTL = 600
+NEWS_CACHE_TTL = 600
+INTRADAY_INTERVALS = {"1m", "5m", "15m", "30m", "1h"}
+
+SYMBOL_RE = re.compile(r"^[A-Za-z0-9.^=\-]{1,24}$")
+
+# UI interval -> yfinance interval + the ranges that interval supports.
+INTERVALS = {
+    "1m": {"label": "1m", "yf": "1m", "ranges": ["1d", "5d"]},
+    "5m": {"label": "5m", "yf": "5m", "ranges": ["1d", "5d", "1mo", "3mo"]},
+    "15m": {"label": "15m", "yf": "15m", "ranges": ["1d", "5d", "1mo", "3mo"]},
+    "30m": {"label": "30m", "yf": "30m", "ranges": ["1d", "5d", "1mo", "3mo"]},
+    "1h": {"label": "1h", "yf": "60m", "ranges": ["1d", "5d", "1mo", "3mo"]},
+    "1d": {"label": "1D", "yf": "1d", "ranges": ["1d", "5d", "1mo", "3mo", "6mo", "ytd", "1y", "2y", "5y", "max"]},
+    "1wk": {"label": "1W", "yf": "1wk", "ranges": ["3mo", "6mo", "ytd", "1y", "2y", "5y", "max"]},
+    "1mo": {"label": "1M", "yf": "1mo", "ranges": ["1y", "2y", "5y", "max"]},
+}
+
+RANGE_LABELS = {
+    "1d": "1D",
+    "5d": "5D",
+    "1mo": "1M",
+    "3mo": "3M",
+    "6mo": "6M",
+    "ytd": "YTD",
+    "1y": "1Y",
+    "2y": "2Y",
+    "5y": "5Y",
+    "max": "All",
+}
+
+# Yahoo has no spot XAU/XAG symbols, so map the names traders actually use to
+# the instruments Yahoo does carry (gold/silver futures, WTI, forex pairs, indices).
+SYMBOL_ALIASES = {
+    "XAUUSD": "GC=F",
+    "XAGUSD": "SI=F",
+    "WTI": "CL=F",
+    "USOIL": "CL=F",
+    "BRENT": "BZ=F",
+    "EURUSD": "EURUSD=X",
+    "GBPUSD": "GBPUSD=X",
+    "USDJPY": "USDJPY=X",
+    "AUDUSD": "AUDUSD=X",
+    "NZDUSD": "NZDUSD=X",
+    "USDCAD": "USDCAD=X",
+    "USDCHF": "USDCHF=X",
+    "EURJPY": "EURJPY=X",
+    "GBPJPY": "GBPJPY=X",
+    "SPX": "^GSPC",
+    "SPX500": "^GSPC",
+    "US500": "^GSPC",
+    "NAS100": "^NDX",
+    "US100": "^NDX",
+    "US30": "^DJI",
+    "GER40": "^GDAXI",
+    "DAX": "^GDAXI",
+    "UK100": "^FTSE",
+    "JP225": "^N225",
+    "DXY": "DX-Y.NYB",
+}
+
+STATIC_INSTRUMENTS = [
+    ("XAUUSD", "Gold / U.S. Dollar", "FX", "Commodity"),
+    ("EURUSD", "Euro / U.S. Dollar", "FX", "Currency"),
+    ("GBPUSD", "British Pound / U.S. Dollar", "FX", "Currency"),
+    ("USDJPY", "U.S. Dollar / Japanese Yen", "FX", "Currency"),
+    ("AUDUSD", "Australian Dollar / U.S. Dollar", "FX", "Currency"),
+    ("USDCAD", "U.S. Dollar / Canadian Dollar", "FX", "Currency"),
+    ("USDCHF", "U.S. Dollar / Swiss Franc", "FX", "Currency"),
+    ("NZDUSD", "New Zealand Dollar / U.S. Dollar", "FX", "Currency"),
+    ("XAGUSD", "Silver / U.S. Dollar", "FX", "Commodity"),
+    ("WTI", "WTI Crude Oil", "NYM", "Commodity"),
+    ("BTC-USD", "Bitcoin USD", "CCC", "Cryptocurrency"),
+    ("ETH-USD", "Ethereum USD", "CCC", "Cryptocurrency"),
+    ("SPX", "S&P 500", "SNP", "Index"),
+    ("NAS100", "Nasdaq 100", "NASDAQ", "Index"),
+    ("US30", "Dow Jones 30", "DJI", "Index"),
+    ("GER40", "DAX 40", "XETRA", "Index"),
+    ("AAPL", "Apple Inc.", "NASDAQ", "Equity"),
+    ("NVDA", "NVIDIA Corporation", "NASDAQ", "Equity"),
+    ("TSLA", "Tesla, Inc.", "NASDAQ", "Equity"),
+]
+
+POPULAR_SYMBOLS = [
+    "XAUUSD",
+    "EURUSD",
+    "GBPUSD",
+    "USDJPY",
+    "BTC-USD",
+    "SPX",
+    "AAPL",
+    "NVDA",
+]
+
+DEFAULT_SYMBOL = "XAUUSD"
+
+
+def canonical_symbol(symbol: str) -> str:
+    return SYMBOL_ALIASES.get(symbol.upper(), symbol.upper())
+
+_cache: dict[tuple, tuple[float, object]] = {}
+_cache_lock = threading.Lock()
+
+
+def _cache_ttl(key):
+    if key[0] == "search":
+        return SEARCH_CACHE_TTL
+    if key[0] == "quotes":
+        return QUOTE_CACHE_TTL
+    if key[0] == "overview":
+        return OVERVIEW_CACHE_TTL
+    interval = key[2] if len(key) > 2 else None
+    return INTRADAY_CACHE_TTL if interval in INTRADAY_INTERVALS else DAILY_CACHE_TTL
+
+
+def _cache_get(key):
+    with _cache_lock:
+        item = _cache.get(key)
+    if item is None:
+        return None
+    created, value = item
+    if time.time() - created > _cache_ttl(key):
+        return None
+    return value
+
+
+def _cache_set(key, value):
+    with _cache_lock:
+        _cache[key] = (time.time(), value)
+
+
+def _round(value, digits=6):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number:  # NaN
+        return None
+    return round(number, digits)
+
+
+def fetch_history(symbol: str, interval: str, rng: str):
+    canonical = canonical_symbol(symbol)
+    cached = _cache_get(("history", canonical, interval, rng))
+    if cached is not None:
+        return {**cached, "symbol": symbol, "cached": True}
+
+    started = time.perf_counter()
+    ticker = yf.Ticker(canonical)
+    try:
+        frame = ticker.history(
+            period=rng,
+            interval=INTERVALS[interval]["yf"],
+            auto_adjust=False,
+            prepost=False,
+            raise_errors=True,
+        )
+    except Exception as exc:  # network / invalid ticker
+        raise RuntimeError(str(exc) or exc.__class__.__name__) from exc
+
+    if frame is None or frame.empty:
+        raise LookupError(
+            f"No data for {symbol} ({INTERVALS[interval]['label']}, {RANGE_LABELS.get(rng, rng)})."
+        )
+
+    index = frame.index
+    tz = getattr(index, "tz", None)
+    if tz is not None:
+        utc = index.tz_convert("UTC")
+        timezone_name = getattr(tz, "key", None) or str(tz)
+    else:
+        utc = index.tz_localize("UTC")
+        timezone_name = "UTC"
+
+    # pandas 3+ keeps the index in whatever resolution yfinance supplied
+    # (often seconds), so convert from the actual datetime unit to epoch ms.
+    unit = getattr(utc.dtype, "unit", "ns")
+    to_ms = {"s": 1_000, "ms": 1, "us": 0.001, "ns": 0.000001}.get(unit, 0.000001)
+    times = [int(ts * to_ms) for ts in utc.astype("int64")]
+
+    def column(name):
+        return frame[name].tolist() if name in frame.columns else [None] * len(frame)
+
+    opens = [_round(v) for v in column("Open")]
+    highs = [_round(v) for v in column("High")]
+    lows = [_round(v) for v in column("Low")]
+    closes = [_round(v) for v in column("Close")]
+    volumes = [int(v) if _round(v) is not None else 0 for v in column("Volume")]
+
+    candles = list(zip(times, opens, highs, lows, closes, volumes))
+    # Drop incomplete rows where any OHLC value is missing.
+    candles = [c for c in candles if None not in c[1:5]]
+    if not candles:
+        raise LookupError(f"No usable candles for {symbol}.")
+
+    payload = {
+        "symbol": canonical,
+        "resolvedSymbol": canonical,
+        "interval": interval,
+        "range": rng,
+        "timezone": timezone_name,
+        "fetchMs": round((time.perf_counter() - started) * 1000, 1),
+        "cached": False,
+        "candles": candles,
+    }
+    _cache_set(("history", canonical, interval, rng), payload)
+    return {**payload, "symbol": symbol}
+
+
+INSTRUMENT_META = {
+    symbol: {"name": name, "exchange": exchange, "type": kind}
+    for symbol, name, exchange, kind in STATIC_INSTRUMENTS
+}
+
+
+def resolve_meta(symbol: str) -> dict:
+    return INSTRUMENT_META.get(symbol.upper(), {})
+
+
+# ---------------------------------------------------------------------------
+# Live tape
+#
+# yfinance's daily downloader only knows yesterday's close, which is why the
+# quote used to look 50 hours old on a Monday.  The chart endpoint below talks
+# to Yahoo's intraday JSON feed and keeps a tiny in-memory tape warm.  Requests
+# from the browser read that cache, so the network cost never lands on a frame.
+# ---------------------------------------------------------------------------
+
+YAHOO_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    ),
+    "Accept": "application/json,text/plain,*/*",
+}
+YAHOO_CHART = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+YAHOO_SPARK = "https://query1.finance.yahoo.com/v8/finance/spark"
+LIVE_INTERVAL = {
+    "1m": "1m",
+    "5m": "5m",
+    "15m": "15m",
+    "30m": "30m",
+    "1h": "1h",
+    "1d": "1h",
+    "1wk": "1d",
+    "1mo": "1d",
+}
+LIVE_TTL = 1.4
+LIVE_IDLE = 90.0
+
+
+class LiveTape:
+    """Background Yahoo chart poller shared by every browser tab."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.subscriptions: dict[tuple[str, str], float] = {}
+        self.cache: dict[tuple[str, str], dict] = {}
+        self.thread = None
+
+    def key_for(self, symbol: str, interval: str):
+        canonical = canonical_symbol(symbol)
+        live_interval = LIVE_INTERVAL.get(interval, "15m")
+        return (canonical, live_interval)
+
+    def subscribe(self, symbol: str, interval: str):
+        key = self.key_for(symbol, interval)
+        with self.lock:
+            self.subscriptions[key] = time.time()
+        self.start()
+        return key
+
+    def start(self):
+        if self.thread and self.thread.is_alive():
+            return
+        with self.lock:
+            if self.thread and self.thread.is_alive():
+                return
+            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread.start()
+
+    def _loop(self):
+        while True:
+            now = time.time()
+            with self.lock:
+                keys = list(self.subscriptions.items())
+                for key, seen in keys:
+                    if now - seen > LIVE_IDLE:
+                        self.subscriptions.pop(key, None)
+                        self.cache.pop(key, None)
+            for key, _seen in keys:
+                with self.lock:
+                    item = self.cache.get(key)
+                    if item and now - item["fetchedAt"] < LIVE_TTL:
+                        continue
+                self.refresh(key)
+            time.sleep(0.5)
+
+    def refresh(self, key):
+        canonical, live_interval = key
+        started = time.perf_counter()
+        try:
+            payload_json = http_get_json(
+                YAHOO_CHART.format(symbol=canonical),
+                params={
+                    "interval": live_interval,
+                    "range": "1d",
+                    "includePrePost": "false",
+                    "events": "div,splits",
+                },
+                timeout=6,
+            )
+            result = (payload_json.get("chart") or {}).get("result") or []
+            if not result:
+                raise RuntimeError("Yahoo returned no chart result")
+            payload = result[0]
+            meta = payload.get("meta") or {}
+            stamps = payload.get("timestamp") or []
+            quote = ((payload.get("indicators") or {}).get("quote") or [{}])[0]
+            opens = quote.get("open") or []
+            highs = quote.get("high") or []
+            lows = quote.get("low") or []
+            closes = quote.get("close") or []
+            volumes = quote.get("volume") or []
+            bars = []
+            for index, stamp in enumerate(stamps):
+                close = closes[index] if index < len(closes) else None
+                if close is None:
+                    continue
+                open_ = opens[index] if index < len(opens) else close
+                high = highs[index] if index < len(highs) else close
+                low = lows[index] if index < len(lows) else close
+                volume = volumes[index] if index < len(volumes) else 0
+                row = [
+                    int(stamp) * 1000,
+                    _round(open_) if _round(open_) is not None else _round(close),
+                    _round(high) if _round(high) is not None else _round(close),
+                    _round(low) if _round(low) is not None else _round(close),
+                    _round(close),
+                    int(volume or 0),
+                ]
+                if None not in row[1:5]:
+                    bars.append(row)
+            price = meta.get("regularMarketPrice")
+            if price is None and bars:
+                price = bars[-1][4]
+            previous = meta.get("chartPreviousClose") or meta.get("previousClose")
+            stamp = meta.get("regularMarketTime")
+            if stamp is None and bars:
+                stamp = bars[-1][0] / 1000
+            with self.lock:
+                self.cache[key] = {
+                    "fetchedAt": time.time(),
+                    "fetchMs": round((time.perf_counter() - started) * 1000, 1),
+                    "price": _round(price),
+                    "previousClose": _round(previous),
+                    "marketTime": int(stamp) * 1000 if stamp else None,
+                    "bars": bars[-400:],
+                    "exchange": meta.get("fullExchangeName") or meta.get("exchangeName"),
+                    "timezone": meta.get("exchangeTimezoneName"),
+                }
+        except Exception as exc:
+            with self.lock:
+                previous = self.cache.get(key) or {}
+                if previous:
+                    previous["error"] = str(exc)
+                    previous["stale"] = True
+
+    def snapshot(self, symbol: str, interval: str):
+        key = self.subscribe(symbol, interval)
+        with self.lock:
+            item = self.cache.get(key)
+        if item is None:
+            self.refresh(key)
+            with self.lock:
+                item = self.cache.get(key)
+        if item is None:
+            return None
+        age = max(0.0, time.time() - item["fetchedAt"])
+        price = item.get("price")
+        previous = item.get("previousClose")
+        change = price - previous if price is not None and previous else None
+        return {
+            **item,
+            "symbol": symbol,
+            "resolvedSymbol": key[0],
+            "interval": interval,
+            "liveInterval": key[1],
+            "change": _round(change),
+            "changePct": _round((change / previous * 100) if change is not None and previous else None),
+            "ageMs": int(age * 1000),
+            "feed": "Yahoo Finance",
+            "delayed": True,
+        }
+
+
+live_tape = LiveTape()
+
+
+# ---------------------------------------------------------------------------
+# Spot tape
+#
+# Yahoo only carries gold/silver futures, so XAUUSD used to inherit the COMEX
+# basis. Biquote publishes keyless MT5 spot ticks (XAUUSD, XAGUSD and the major
+# FX pairs) with bid/ask and day-change data. A single background poller keeps
+# those ticks warm; the browser receives them over SSE rather than polling.
+# ---------------------------------------------------------------------------
+
+BIQUOTE_API = "https://biquote.io"
+BIQUOTE_LATEST = f"{BIQUOTE_API}/api/latest"
+SPOT_SYMBOLS = {
+    "XAUUSD": "XAUUSD",
+    "XAGUSD": "XAGUSD",
+    "EURUSD": "EURUSD",
+    "GBPUSD": "GBPUSD",
+    "USDJPY": "USDJPY",
+    "AUDUSD": "AUDUSD",
+    "NZDUSD": "NZDUSD",
+    "USDCAD": "USDCAD",
+    "USDCHF": "USDCHF",
+    "EURJPY": "EURJPY",
+    "GBPJPY": "GBPJPY",
+}
+SPOT_POLL = 0.1
+SPOT_IDLE = 20.0
+BIQUOTE_INTERVALS = {
+    "1m": "1m",
+    "5m": "5m",
+    "15m": "15m",
+    "30m": "30m",
+    "1h": "1h",
+}
+BIQUOTE_LIMITS = {"1m": 300, "5m": 288, "15m": 192, "30m": 192, "1h": 168}
+_spot_bars_cache: dict[tuple, tuple[float, list]] = {}
+_spot_bars_lock = threading.Lock()
+
+
+def _iso_ms(value):
+    if not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return int(moment.timestamp() * 1000)
+
+
+def _normalise_biquote(symbol, item):
+    if not isinstance(item, dict):
+        return None
+    try:
+        bid = float(item.get("bid"))
+        ask = float(item.get("ask"))
+        price = float(item.get("mid"))
+    except (TypeError, ValueError):
+        return None
+    if not (price > 0 and bid > 0 and ask > 0):
+        return None
+    try:
+        pct = float(item.get("dayDiffPercent"))
+    except (TypeError, ValueError):
+        pct = None
+    previous = None
+    if pct is not None and pct > -100:
+        previous = price / (1 + pct / 100)
+    stamp = _iso_ms(item.get("timestamp") or item.get("lastQuoteAt"))
+    age_seconds = item.get("quoteAgeSeconds")
+    if age_seconds is None and stamp:
+        age_seconds = max(0, int(time.time() - stamp / 1000))
+    age_ms = int(float(age_seconds) * 1000) if age_seconds is not None else None
+    market_state = str(item.get("marketState") or "").lower() or None
+    stale = bool(item.get("stale")) or market_state == "closed" or (age_ms or 0) > 90_000
+    return {
+        "symbol": symbol,
+        "price": _round(price),
+        "bid": _round(bid),
+        "ask": _round(ask),
+        "spread": _round(ask - bid),
+        "previousClose": _round(previous),
+        "change": _round(price - previous) if previous else None,
+        "changePct": _round(pct, 4) if pct is not None else None,
+        "timestamp": stamp,
+        "receivedAt": int(time.time() * 1000),
+        "ageMs": age_ms,
+        "marketState": market_state,
+        "stale": stale,
+        "source": item.get("source") or "MetaTrader 5",
+        "feed": "Biquote · MT5 spot",
+    }
+
+
+def fetch_biquote_bars(symbol, interval, limit, max_age=1.0):
+    """Recent true-spot OHLC from Biquote, oldest first."""
+    biquote_interval = BIQUOTE_INTERVALS.get(interval)
+    if symbol not in SPOT_SYMBOLS or not biquote_interval:
+        return []
+    key = (symbol, biquote_interval, limit)
+    with _spot_bars_lock:
+        cached = _spot_bars_cache.get(key)
+    if cached and time.time() - cached[0] <= max_age:
+        return list(cached[1])
+    url = f"{BIQUOTE_API}/api/{SPOT_SYMBOLS[symbol]}/ohlc"
+    try:
+        payload = http_get_json(
+            url,
+            params={"interval": biquote_interval, "limit": max(1, min(1000, limit))},
+            timeout=5,
+        )
+    except Exception:
+        return list(cached[1]) if cached else []
+    raw = payload.get("bars") if isinstance(payload, dict) else None
+    bars = []
+    for item in reversed(raw or []):
+        stamp = _iso_ms(item.get("openTime"))
+        if stamp is None:
+            continue
+        try:
+            bars.append(
+                [
+                    stamp,
+                    _round(item.get("open")),
+                    _round(item.get("high")),
+                    _round(item.get("low")),
+                    _round(item.get("close")),
+                    int(item.get("tickVolume") or item.get("volume") or 0),
+                ]
+            )
+        except (TypeError, ValueError):
+            continue
+    bars = [row for row in bars if None not in row[1:5]]
+    if bars:
+        with _spot_bars_lock:
+            _spot_bars_cache[key] = (time.time(), bars)
+    return bars
+
+
+def _average(values):
+    values = [value for value in values if value is not None]
+    return sum(values) / len(values) if values else None
+
+
+def merge_spot_bars(raw, spot_bars, tick, reference_price=None):
+    """Splice true-spot recent bars into Yahoo history without a seam.
+
+    Yahoo bars outside the recent Biquote window are shifted by the average
+    overlap offset. Overlapping bars are replaced by the real spot bars, and
+    the current bar finishes on the streamed tick. If the two windows do not
+    overlap, the live futures quote is the fallback anchor.
+    """
+    raw = list(raw or [])
+    spot_bars = sorted(spot_bars or [], key=lambda row: row[0])
+    if not raw and not spot_bars:
+        return []
+    by_time = {row[0]: row for row in spot_bars}
+    offsets = []
+    for row in raw[-80:]:
+        match = by_time.get(row[0])
+        if match:
+            offsets.append(match[4] - row[4])
+    offset = _average(offsets)
+    if offset is None:
+        reference = reference_price if reference_price is not None else (raw[-1][4] if raw else tick["price"])
+        offset = tick["price"] - reference
+
+    merged = []
+    spot_start = spot_bars[0][0] if spot_bars else None
+    for row in raw:
+        match = by_time.get(row[0])
+        if match:
+            merged.append(match)
+        elif spot_start is not None and row[0] >= spot_start:
+            # Yahoo sometimes emits irregular intraday bars (e.g. 23:06:48 on
+            # a 15m series). The Biquote section is the authoritative grid, so
+            # drop any non-aligned Yahoo bar that falls inside it.
+            continue
+        else:
+            merged.append(
+                [
+                    row[0],
+                    _round(row[1] + offset),
+                    _round(row[2] + offset),
+                    _round(row[3] + offset),
+                    _round(row[4] + offset),
+                    row[5],
+                ]
+            )
+    merged.extend(spot_bars)
+
+    by_time = {}
+    for row in merged:
+        by_time[row[0]] = row
+    merged = [by_time[stamp] for stamp in sorted(by_time)]
+    if merged:
+        last = merged[-1]
+        last[4] = tick["price"]
+        last[2] = max(last[2], tick["price"])
+        last[3] = min(last[3], tick["price"])
+    return merged
+
+
+def fetch_biquote_ticks(symbols):
+    """Return normalised Biquote ticks for the requested app symbols."""
+    wanted = list(dict.fromkeys(symbol for symbol in symbols if symbol in SPOT_SYMBOLS))
+    if not wanted:
+        return {}
+    query = urlencode([("symbols", SPOT_SYMBOLS[symbol]) for symbol in wanted])
+    try:
+        payload = http_get_json(f"{BIQUOTE_LATEST}?{query}", timeout=5)
+    except Exception:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    out = {}
+    for symbol in wanted:
+        tick = _normalise_biquote(symbol, payload.get(SPOT_SYMBOLS[symbol]))
+        if tick:
+            out[symbol] = tick
+    return out
+
+
+class SpotTape:
+    """Shared background spot ticker fed by Biquote's MT5 quote API."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.subscriptions: dict[str, float] = {}
+        self.ticks: dict[str, dict] = {}
+        self.thread = None
+
+    def subscribe(self, symbol):
+        symbol = str(symbol or "").upper()
+        if symbol not in SPOT_SYMBOLS:
+            return False
+        with self.lock:
+            self.subscriptions[symbol] = time.time()
+        self.start()
+        return True
+
+    def start(self):
+        with self.lock:
+            if self.thread and self.thread.is_alive():
+                return
+            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread.start()
+
+    def _loop(self):
+        while True:
+            now = time.time()
+            with self.lock:
+                for symbol, seen in list(self.subscriptions.items()):
+                    if now - seen > SPOT_IDLE:
+                        self.subscriptions.pop(symbol, None)
+                        self.ticks.pop(symbol, None)
+                active = list(self.subscriptions)
+            if not active:
+                time.sleep(1.0)
+                continue
+            self.refresh(active)
+            time.sleep(SPOT_POLL)
+
+    def refresh(self, symbols):
+        ticks = fetch_biquote_ticks(symbols)
+        if not ticks:
+            return
+        with self.lock:
+            for symbol, tick in ticks.items():
+                if symbol in self.subscriptions:
+                    self.ticks[symbol] = tick
+
+    def peek(self, symbol):
+        symbol = str(symbol or "").upper()
+        with self.lock:
+            tick = self.ticks.get(symbol)
+        return dict(tick) if tick else None
+
+    def snapshot(self, symbol):
+        symbol = str(symbol or "").upper()
+        if not self.subscribe(symbol):
+            return None
+        tick = self.peek(symbol)
+        if tick is None:
+            self.refresh([symbol])
+            tick = self.peek(symbol)
+        return tick
+
+
+spot_tape = SpotTape()
+
+
+def _spot_meta(tick):
+    return {
+        key: tick.get(key)
+        for key in (
+            "price",
+            "bid",
+            "ask",
+            "spread",
+            "previousClose",
+            "timestamp",
+            "receivedAt",
+            "ageMs",
+            "marketState",
+            "stale",
+            "source",
+            "feed",
+        )
+    }
+
+
+def align_history_to_spot(payload, tick, reference_price=None):
+    """Put Yahoo history on the spot basis and splice in true spot bars."""
+    candles = payload.get("candles") or []
+    if not candles:
+        return payload
+    interval = payload.get("interval")
+    symbol = payload.get("symbol")
+    limit = BIQUOTE_LIMITS.get(interval)
+    spot_bars = fetch_biquote_bars(symbol, interval, limit, max_age=2.0) if limit else []
+    merged = merge_spot_bars(candles, spot_bars, tick, reference_price)
+    if not merged:
+        return payload
+    anchor = reference_price if reference_price is not None else candles[-1][4]
+    basis = float(tick["price"]) - float(anchor)
+    return {
+        **payload,
+        "candles": merged,
+        "basis": _round(basis),
+        "spotSymbol": symbol,
+        "feed": tick["feed"],
+        "delayed": bool(tick["stale"]),
+        "spot": _spot_meta(tick),
+    }
+
+
+def spot_live_payload(base, tick, interval=None):
+    """Merge a spot tick and true-spot bars into the live payload."""
+    price = tick["price"]
+    raw = (base or {}).get("bars") or []
+    interval = (base or {}).get("interval") or interval or "15m"
+    live_interval = (base or {}).get("liveInterval") or LIVE_INTERVAL.get(interval) or interval
+    spot_bars = []
+    if interval in BIQUOTE_INTERVALS and live_interval == interval:
+        spot_bars = fetch_biquote_bars(tick["symbol"], interval, 24, max_age=0.25)
+    reference = (base or {}).get("price")
+    bars = merge_spot_bars(raw, spot_bars, tick, reference)
+    last_close = float(reference) if reference is not None else (float(raw[-1][4]) if raw else price)
+    basis = price - last_close
+    previous = tick.get("previousClose")
+    if previous is None and base and base.get("previousClose") is not None:
+        previous = base["previousClose"] + basis
+    change = price - previous if previous else None
+    return {
+        **(base or {}),
+        "symbol": (base or {}).get("symbol") or tick["symbol"],
+        "resolvedSymbol": (base or {}).get("resolvedSymbol") or tick["symbol"],
+        "spotSymbol": tick["symbol"],
+        "interval": (base or {}).get("interval") or interval,
+        "liveInterval": live_interval or interval,
+        "price": price,
+        "previousClose": _round(previous),
+        "change": _round(change),
+        "changePct": _round((change / previous * 100) if previous else None),
+        "marketTime": tick.get("timestamp"),
+        "bars": bars,
+        "basis": _round(basis),
+        "ageMs": tick.get("ageMs"),
+        "feed": tick["feed"],
+        "delayed": bool(tick["stale"]),
+        "marketState": tick.get("marketState"),
+        "stale": bool(tick["stale"]),
+        "spot": _spot_meta(tick),
+    }
+
+
+def align_overview_to_spot(payload, tick):
+    last = payload.get("last")
+    if last is None:
+        return payload
+    basis = tick["price"] - float(last)
+    previous = payload.get("previousClose")
+    adjusted_last = tick["price"]
+    adjusted_previous = (previous + basis) if previous is not None else None
+    change = adjusted_last - adjusted_previous if adjusted_previous is not None else None
+    return {
+        **payload,
+        "last": _round(adjusted_last),
+        "previousClose": _round(adjusted_previous),
+        "change": _round(change),
+        "changePct": _round((change / adjusted_previous * 100) if adjusted_previous else None),
+        "high52": _round(payload["high52"] + basis) if payload.get("high52") is not None else None,
+        "low52": _round(payload["low52"] + basis) if payload.get("low52") is not None else None,
+        "basis": _round(basis),
+        "feed": tick["feed"],
+        "delayed": bool(tick["stale"]),
+        "spot": _spot_meta(tick),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Factory: ForexFactory calendar + dotted world globe
+#
+# The globe feed started life in Desktop/mt5/factory.py.  This keeps its
+# calendar source and Natural Earth dot cloud, but renders it in the browser
+# behind an on-demand Factory button instead of a tkinter window.
+# ---------------------------------------------------------------------------
+
+FF_THIS = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+FF_NEXT = "https://nfs.faireconomy.media/ff_calendar_nextweek.json"
+NEWS_PATH = DATA_DIR / "factory_news.json"
+GLOBE_PATH = PROJECT_DIR / "static" / "data" / "globe.bin"
+GLOBE_META_PATH = PROJECT_DIR / "static" / "data" / "globe.json"
+CCY_LIST = ["USD", "CAD", "EUR", "GBP", "CHF", "JPY", "CNY", "AUD", "NZD"]
+CCY_CENTRES = {
+    "USD": (39.8, -98.6, "United States"),
+    "CAD": (56.0, -106.0, "Canada"),
+    "EUR": (48.5, 10.0, "Eurozone"),
+    "GBP": (54.0, -2.0, "United Kingdom"),
+    "CHF": (46.8, 8.2, "Switzerland"),
+    "JPY": (36.2, 138.3, "Japan"),
+    "CNY": (35.0, 104.0, "China"),
+    "AUD": (-25.0, 134.0, "Australia"),
+    "NZD": (-41.0, 173.0, "New Zealand"),
+}
+_news_lock = threading.Lock()
+_news_refreshing = False
+
+
+def _parse_news_time(value: str):
+    if not value:
+        return None
+    text = str(value).strip().replace("Z", "+00:00")
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        try:
+            moment = datetime.strptime(text[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _news_snapshot():
+    """Last successful payload from disk. A cold start must never wait on the web."""
+    try:
+        data = json.loads(NEWS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    payload = data.get("payload") if isinstance(data, dict) else None
+    if not isinstance(payload, dict) or not payload.get("events"):
+        return None
+    now_ms = int(time.time() * 1000)
+    events = []
+    for event in payload["events"]:
+        stamp = event.get("timestamp")
+        if not isinstance(stamp, (int, float)):
+            continue
+        minutes = int((stamp - now_ms) // 60000)
+        if minutes < -180 or minutes > 8 * 24 * 60:
+            continue
+        events.append({**event, "minutesUntil": minutes})
+    if not events:
+        return None
+    return {
+        **payload,
+        "events": events,
+        "count": len(events),
+        "source": "ForexFactory (snapshot)",
+        "generatedAt": now_ms,
+    }
+
+
+def _refresh_factory_news_async():
+    """Scrape in the background while the browser already has something to draw."""
+    global _news_refreshing
+    with _news_lock:
+        if _news_refreshing:
+            return
+        _news_refreshing = True
+
+    def run():
+        global _news_refreshing
+        try:
+            _build_factory_news(force=True)
+        except Exception:
+            pass
+        finally:
+            with _news_lock:
+                _news_refreshing = False
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def fetch_factory_news():
+    cached = _cache_get(("factory-news",))
+    if cached is not None:
+        return cached
+    snapshot = _news_snapshot()
+    if snapshot is not None:
+        _cache_set(("factory-news",), snapshot)
+        _refresh_factory_news_async()
+        return snapshot
+    if _news_refreshing:
+        # First run with no snapshot yet: answer now, the browser polls again within a minute.
+        return {
+            "events": [],
+            "source": "ForexFactory (loading)",
+            "generatedAt": int(time.time() * 1000),
+            "count": 0,
+        }
+    _refresh_factory_news_async()
+    return _news_snapshot() or {
+        "events": [],
+        "source": "ForexFactory (loading)",
+        "generatedAt": int(time.time() * 1000),
+        "count": 0,
+    }
+
+
+def _build_factory_news(force=False):
+    if not force:
+        cached = _cache_get(("factory-news",))
+        if cached is not None:
+            return cached
+
+    with _news_lock:
+        if not force:
+            cached = _cache_get(("factory-news",))
+            if cached is not None:
+                return cached
+        raw_events: list[dict] = []
+        source = ""
+        for label, url in (("thisweek", FF_THIS), ("nextweek", FF_NEXT)):
+            try:
+                response = requests.get(url, headers=YAHOO_HEADERS, timeout=8)
+                response.raise_for_status()
+                payload = response.json()
+                if isinstance(payload, dict):
+                    payload = payload.get("events") or []
+                if isinstance(payload, list):
+                    raw_events.extend(payload)
+                    source = source or f"ForexFactory ({label})"
+            except Exception:
+                continue
+
+        if raw_events:
+            try:
+                NEWS_PATH.write_text(json.dumps({"events": raw_events}), encoding="utf-8")
+            except OSError:
+                pass
+        elif NEWS_PATH.exists():
+            try:
+                raw_events = json.loads(NEWS_PATH.read_text(encoding="utf-8")).get("events") or []
+                source = "ForexFactory (cached)"
+            except (OSError, ValueError):
+                raw_events = []
+
+        now = datetime.now(timezone.utc)
+        events = []
+        seen = set()
+        for item in raw_events:
+            if not isinstance(item, dict):
+                continue
+            moment = _parse_news_time(item.get("date") or item.get("dt") or "")
+            if moment is None or moment < now - timedelta(hours=3) or moment > now + timedelta(days=8):
+                continue
+            currency = str(item.get("currency") or item.get("country") or "").upper()
+            title = str(item.get("title") or "").strip()
+            impact = str(item.get("impact") or "").strip()
+            unique = (moment.isoformat(), currency, title)
+            if unique in seen:
+                continue
+            seen.add(unique)
+            lat, lon, country = CCY_CENTRES.get(currency, (None, None, currency))
+            events.append(
+                {
+                    "dt": moment.isoformat(),
+                    "timestamp": int(moment.timestamp() * 1000),
+                    "currency": currency,
+                    "country": country,
+                    "lat": lat,
+                    "lon": lon,
+                    "impact": impact,
+                    "title": title,
+                    "forecast": str(item.get("forecast") or ""),
+                    "previous": str(item.get("previous") or ""),
+                    "minutesUntil": int((moment - now).total_seconds() // 60),
+                }
+            )
+        events.sort(key=lambda entry: entry["timestamp"])
+        payload = {
+            "events": events,
+            "source": source or "ForexFactory (unavailable)",
+            "generatedAt": int(time.time() * 1000),
+            "count": len(events),
+        }
+        try:
+            NEWS_PATH.write_text(
+                json.dumps({"events": raw_events, "payload": payload}), encoding="utf-8"
+            )
+        except OSError:
+            pass
+        _cache_set(("factory-news",), payload)
+        return payload
+
+
+def ensure_globe_data():
+    """Convert factory.py's Natural Earth dot cache into a tiny binary blob."""
+    if GLOBE_PATH.exists() and GLOBE_META_PATH.exists():
+        return True
+    source = Path.home() / ".cache" / "forex_globe_maps" / "dots_0.63_50m.npz"
+    if not source.exists():
+        return False
+    try:
+        import numpy as np
+
+        archive = np.load(source, allow_pickle=True)
+        latitudes = archive["lat"]
+        longitudes = archive["lon"]
+        currencies = archive["ccy"]
+        GLOBE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        body = bytearray()
+        for lat, lon, ccy in zip(latitudes, longitudes, currencies):
+            body += np.array([lat, lon], dtype="<f4").tobytes()
+            body += int(ccy).to_bytes(1, "little", signed=True)
+        GLOBE_PATH.write_bytes(bytes(body))
+        GLOBE_META_PATH.write_text(
+            json.dumps(
+                {
+                    "count": len(latitudes),
+                    "stride": 9,
+                    "currencies": CCY_LIST,
+                    "source": "Natural Earth 50m land",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return True
+    except Exception:
+        return False
+
+
+def fetch_spark_quotes(canonicals: list[str]):
+    """One small batched request for fresh watchlist prices."""
+    if not canonicals:
+        return {}
+    try:
+        payload = http_get_json(
+            YAHOO_SPARK,
+            params={
+                "symbols": ",".join(canonicals),
+                "range": "1d",
+                "interval": "5m",
+                "includePrePost": "false",
+            },
+            timeout=7,
+        )
+    except Exception:
+        return {}
+    out = {}
+    for canonical in canonicals:
+        item = payload.get(canonical)
+        if not isinstance(item, dict):
+            continue
+        closes = [value for value in (item.get("close") or []) if value is not None]
+        price = item.get("fulldayPrice") or (closes[-1] if closes else None)
+        previous = item.get("previousClose") or item.get("chartPreviousClose")
+        if price is None:
+            continue
+        stamps = item.get("timestamp") or []
+        change = price - previous if previous else 0
+        out[canonical] = {
+            "price": _round(price),
+            "change": _round(change),
+            "changePct": _round((change / previous * 100) if previous else 0),
+            "volume": 0,
+            "time": int(stamps[-1]) * 1000 if stamps else None,
+            "live": True,
+        }
+    return out
+
+
+def fetch_overview(symbol: str):
+    canonical = canonical_symbol(symbol)
+    cached = _cache_get(("overview", canonical))
+    if cached is not None:
+        return {**cached, "symbol": symbol, "cached": True}
+
+    started = time.perf_counter()
+    frame = yf.Ticker(canonical).history(
+        period="1y", interval="1d", auto_adjust=False, raise_errors=True
+    )
+    if frame is None or frame.empty:
+        raise LookupError(f"No daily history for {symbol}.")
+
+    closes = frame["Close"].dropna()
+    if closes.empty:
+        raise LookupError(f"No daily closes for {symbol}.")
+
+    last_time = closes.index[-1]
+    last = float(closes.iloc[-1])
+    previous = float(closes.iloc[-2]) if len(closes) > 1 else last
+
+    def change_since(moment):
+        subset = closes[closes.index <= moment]
+        if subset.empty:
+            return None
+        base = float(subset.iloc[-1])
+        return round((last / base - 1) * 100, 2) if base else None
+
+    import pandas as pd  # local import keeps module import light
+
+    year_start = pd.Timestamp(year=last_time.year, month=1, day=1)
+    if last_time.tz is not None:
+        year_start = year_start.tz_localize(last_time.tz)
+
+    performance = {
+        "1W": change_since(last_time - pd.Timedelta(days=7)),
+        "1M": change_since(last_time - pd.Timedelta(days=30)),
+        "3M": change_since(last_time - pd.Timedelta(days=91)),
+        "6M": change_since(last_time - pd.Timedelta(days=182)),
+        "YTD": change_since(year_start),
+        "1Y": change_since(last_time - pd.Timedelta(days=365)),
+    }
+
+    volumes = frame["Volume"].dropna() if "Volume" in frame else None
+    avg_volume = int(volumes.tail(30).mean()) if volumes is not None and len(volumes) else 0
+    meta = resolve_meta(symbol)
+
+    payload = {
+        "symbol": symbol,
+        "resolvedSymbol": canonical,
+        "last": round(last, 6),
+        "previousClose": round(previous, 6),
+        "change": round(last - previous, 6),
+        "changePct": round(((last - previous) / previous * 100) if previous else 0, 3),
+        "high52": round(float(closes.tail(252).max()), 6),
+        "low52": round(float(closes.tail(252).min()), 6),
+        "avgVolume30": avg_volume,
+        "performance": performance,
+        "name": meta.get("name"),
+        "exchange": meta.get("exchange"),
+        "type": meta.get("type"),
+        "fetchMs": round((time.perf_counter() - started) * 1000, 1),
+        "cached": False,
+    }
+    _cache_set(("overview", canonical), payload)
+    return payload
+
+
+def search_symbols(query: str):
+    key = ("search", query.lower())
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+
+    needle = query.lower()
+    results = []
+    seen = set()
+
+    def add(symbol, name, exchange, kind):
+        if not symbol or symbol.upper() in seen:
+            return
+        seen.add(symbol.upper())
+        results.append(
+            {"symbol": symbol, "name": name or symbol, "exchange": exchange or "", "type": kind or ""}
+        )
+
+    # Forex / commodities / indices the app knows by short names first, because
+    # Yahoo's search often misses aliases such as XAUUSD.
+    for symbol, name, exchange, kind in STATIC_INSTRUMENTS:
+        if needle in symbol.lower() or needle in name.lower():
+            add(symbol, name, exchange, kind)
+
+    try:
+        found = yf.Search(query, max_results=12, enable_fuzzy_query=True).quotes or []
+    except Exception:
+        found = []
+
+    allowed = {"EQUITY", "ETF", "INDEX", "CRYPTOCURRENCY", "CURRENCY", "MUTUALFUND"}
+    for item in found:
+        symbol = item.get("symbol")
+        if not symbol:
+            continue
+        kind = (item.get("quoteType") or "").upper()
+        if kind and kind not in allowed:
+            continue
+        add(
+            symbol,
+            item.get("shortname") or item.get("longname"),
+            item.get("exchDisp") or item.get("exchange"),
+            item.get("typeDisp") or kind.title(),
+        )
+        if len(results) >= 10:
+            break
+
+    results = results[:10]
+    _cache_set(key, results)
+    return results
+
+
+@app.get("/")
+def index():
+    return app.send_static_file("index.html")
+
+
+@app.get("/api/meta")
+def api_meta():
+    return jsonify(
+        {
+            "port": PORT,
+            "defaultSymbol": DEFAULT_SYMBOL,
+            "defaultInterval": "1d",
+            "defaultRange": "6mo",
+            "intervals": [
+                {
+                    "id": key,
+                    "label": spec["label"],
+                    "ranges": [{"id": r, "label": RANGE_LABELS[r]} for r in spec["ranges"]],
+                }
+                for key, spec in INTERVALS.items()
+            ],
+            "popular": [
+                {"symbol": s, "name": n, "exchange": ex, "type": t}
+                for s, n, ex, t in STATIC_INSTRUMENTS
+                if s in POPULAR_SYMBOLS
+            ],
+        }
+    )
+
+
+@app.get("/api/factory")
+def api_factory():
+    payload = fetch_factory_news()
+    ready = ensure_globe_data()
+    payload = {
+        **payload,
+        "now": int(time.time() * 1000),
+        "globe": {
+            "ready": ready,
+            "url": "/static/data/globe.bin",
+            "metaUrl": "/static/data/globe.json",
+        },
+    }
+    return jsonify(payload)
+
+
+@app.get("/api/history")
+def api_history():
+    symbol = (request.args.get("symbol") or "").strip().upper()
+    interval = (request.args.get("interval") or "1d").strip()
+    rng = (request.args.get("range") or "6mo").strip()
+
+    if not SYMBOL_RE.match(symbol):
+        return jsonify({"error": "Invalid or missing symbol."}), 400
+    if interval not in INTERVALS:
+        return jsonify({"error": f"Unsupported interval: {interval}"}), 400
+    if rng not in INTERVALS[interval]["ranges"]:
+        return jsonify({"error": f"Range {rng} is not available for {interval} bars."}), 400
+
+    try:
+        payload = fetch_history(symbol, interval, rng)
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except RuntimeError as exc:
+        return jsonify({"error": f"Could not load data: {exc}"}), 502
+
+    # The chart source is Yahoo futures/CFD history. Shift it onto the live
+    # spot basis so the newest candle, quote and last-price line all agree.
+    tick = spot_tape.snapshot(symbol)
+    if tick:
+        reference = None
+        tape = live_tape.snapshot(symbol, interval)
+        if tape:
+            reference = tape.get("price")
+        payload = align_history_to_spot(payload, tick, reference)
+    return jsonify(payload)
+
+
+@app.get("/api/live")
+def api_live():
+    symbol = (request.args.get("symbol") or "").strip().upper()
+    interval = (request.args.get("interval") or "15m").strip()
+    if not SYMBOL_RE.match(symbol):
+        return jsonify({"error": "Invalid or missing symbol."}), 400
+    if interval not in INTERVALS:
+        return jsonify({"error": f"Unsupported interval: {interval}"}), 400
+    spot = spot_tape.snapshot(symbol)
+    # Intraday spot bars come straight from Biquote, so this path does not wait
+    # on Yahoo's futures tape at all. Daily/weekly candles still use the tape.
+    if spot and interval in BIQUOTE_INTERVALS:
+        return jsonify(spot_live_payload(None, spot, interval))
+    payload = live_tape.snapshot(symbol, interval)
+    if spot:
+        return jsonify(spot_live_payload(payload, spot, interval))
+    if payload is None:
+        return jsonify({"error": "Live tape unavailable for this symbol."}), 503
+    return jsonify(payload)
+
+
+@app.get("/api/stream")
+def api_stream():
+    """Server-sent spot ticks for the active chart."""
+    symbol = (request.args.get("symbol") or "").strip().upper()
+
+    def generate():
+        if symbol not in SPOT_SYMBOLS:
+            yield "event: unsupported\ndata: {}\n\n"
+            return
+        spot_tape.subscribe(symbol)
+        last_key = None
+        last_beat = 0.0
+        started = time.time()
+        while time.time() - started < 3600:
+            tick = spot_tape.snapshot(symbol)
+            if tick:
+                key = (tick["price"], tick["bid"], tick["ask"], tick["timestamp"])
+                if key != last_key:
+                    yield f"data: {json.dumps(tick)}\n\n"
+                    last_key = key
+            now = time.time()
+            if now - last_beat > 10:
+                yield ": keep-alive\n\n"
+                last_beat = now
+            time.sleep(0.02)
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@app.get("/api/quotes")
+def api_quotes():
+    requested: list[str] = []
+    for part in (request.args.get("symbols") or "").split(","):
+        symbol = part.strip().upper()
+        if symbol and SYMBOL_RE.match(symbol) and symbol not in requested:
+            requested.append(symbol)
+    if not requested:
+        return jsonify({"results": []})
+    requested = requested[:15]
+
+    cached = _cache_get(("quotes", tuple(requested)))
+    if cached is not None:
+        return jsonify({"results": cached})
+
+    canonical_of = {symbol: canonical_symbol(symbol) for symbol in requested}
+    canonicals = list(dict.fromkeys(canonical_of[symbol] for symbol in requested))
+    spot_quotes = fetch_biquote_ticks(requested)
+    quotes: dict[str, dict] = fetch_spark_quotes(canonicals)
+    missing = [canonical for canonical in canonicals if canonical not in quotes]
+
+    def record(canonical, closes, volumes):
+        closes = closes.dropna()
+        if closes.empty:
+            return
+        price = float(closes.iloc[-1])
+        previous = float(closes.iloc[-2]) if len(closes) > 1 else price
+        volume = 0
+        if volumes is not None:
+            volumes = volumes.dropna()
+            if not volumes.empty:
+                volume = int(volumes.iloc[-1])
+        change = price - previous
+        quotes[canonical] = {
+            "price": round(price, 6),
+            "change": round(change, 6),
+            "changePct": round((change / previous * 100) if previous else 0, 3),
+            "volume": volume,
+        }
+
+    frame = None
+    if missing:
+        try:
+            frame = yf.download(
+                tickers=" ".join(missing),
+                period="5d",
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=False,
+                progress=False,
+                threads=True,
+                timeout=15,
+            )
+        except Exception:
+            frame = None
+
+    if frame is not None and not frame.empty:
+        multi = isinstance(frame.columns, pd.MultiIndex)
+        for canonical in missing:
+            try:
+                sub = frame[canonical] if multi else frame
+                record(canonical, sub["Close"], sub["Volume"] if "Volume" in sub else None)
+            except Exception:
+                continue
+
+    # yfinance's batch downloader sometimes silently omits a ticker; retry those
+    # individually so the watchlist has no holes.
+    for canonical in missing:
+        if canonical in quotes:
+            continue
+        try:
+            history = yf.Ticker(canonical).history(
+                period="5d", interval="1d", auto_adjust=False, raise_errors=True
+            )
+            if history is None or history.empty:
+                continue
+            record(
+                canonical,
+                history["Close"],
+                history["Volume"] if "Volume" in history else None,
+            )
+        except Exception:
+            continue
+
+    results = []
+    for symbol in requested:
+        base = quotes.get(canonical_of[symbol]) or {}
+        spot = spot_quotes.get(symbol)
+        if spot:
+            quote = {
+                "price": spot["price"],
+                "previousClose": spot.get("previousClose"),
+                "change": spot.get("change"),
+                "changePct": spot.get("changePct"),
+                "volume": base.get("volume", 0),
+                "time": spot.get("timestamp"),
+                "live": not spot["stale"],
+                "feed": spot["feed"],
+                "marketState": spot.get("marketState"),
+                "spot": _spot_meta(spot),
+            }
+        else:
+            quote = base
+        if quote:
+            meta = resolve_meta(symbol) or resolve_meta(canonical_of[symbol])
+            results.append(
+                {
+                    "symbol": symbol,
+                    **quote,
+                    "name": meta.get("name"),
+                    "exchange": meta.get("exchange"),
+                    "type": meta.get("type"),
+                    "time": quote.get("time"),
+                    "live": bool(quote.get("live")),
+                }
+            )
+
+    _cache_set(("quotes", tuple(requested)), results)
+    return jsonify({"results": results})
+
+
+@app.get("/api/overview")
+def api_overview():
+    symbol = (request.args.get("symbol") or "").strip().upper()
+    if not SYMBOL_RE.match(symbol):
+        return jsonify({"error": "Invalid or missing symbol."}), 400
+    try:
+        payload = fetch_overview(symbol)
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except Exception as exc:
+        return jsonify({"error": f"Could not load overview: {exc}"}), 502
+    tick = spot_tape.peek(symbol)
+    if tick:
+        payload = align_overview_to_spot(payload, tick)
+    return jsonify(payload)
+
+
+@app.get("/api/workspace")
+def api_workspace_get():
+    with _workspace_lock:
+        try:
+            payload = json.loads(WORKSPACE_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return jsonify({})
+    return jsonify(payload if isinstance(payload, dict) else {})
+
+
+@app.put("/api/workspace")
+def api_workspace_put():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Workspace payload must be a JSON object."}), 400
+
+    payload["savedAt"] = int(time.time() * 1000)
+    encoded = json.dumps(payload)
+    if len(encoded) > 512_000:
+        return jsonify({"error": "Workspace is too large."}), 413
+
+    temporary = WORKSPACE_PATH.with_suffix(".json.tmp")
+    with _workspace_lock:
+        try:
+            temporary.write_text(encoded, encoding="utf-8")
+            os.replace(temporary, WORKSPACE_PATH)
+        except OSError as exc:
+            return jsonify({"error": f"Could not persist workspace: {exc}"}), 500
+    return jsonify({"ok": True, "savedAt": payload["savedAt"]})
+
+
+@app.get("/api/search")
+def api_search():
+    query = (request.args.get("q") or "").strip()
+    if len(query) < 1:
+        return jsonify({"results": []})
+    if len(query) > 40:
+        query = query[:40]
+    try:
+        return jsonify({"results": search_symbols(query)})
+    except Exception:
+        return jsonify({"results": []})
+
+
+def warm_cache():
+    """Keep the default charts hot so the first paint is usually cache-fast."""
+    time.sleep(0.4)
+    # Warm the calendar in the background so the first Factory open is instant.
+    try:
+        _refresh_factory_news_async()
+    except Exception:
+        pass
+    tick = 0
+    while True:
+        try:
+            # Refresh the intraday default every minute; daily frames less often.
+            fetch_history(DEFAULT_SYMBOL, "15m", "1mo")
+            if tick % 5 == 0:
+                fetch_history(DEFAULT_SYMBOL, "1d", "6mo")
+                fetch_history("EURUSD", "1d", "6mo")
+        except Exception:
+            pass
+        tick += 1
+        time.sleep(60)
+
+
+if __name__ == "__main__":
+    threading.Thread(target=warm_cache, daemon=True).start()
+    app.run(host="0.0.0.0", port=PORT, threaded=True, debug=False)

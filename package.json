@@ -1,0 +1,15 @@
+{
+  "name": "pyview",
+  "private": true,
+  "version": "1.0.0",
+  "description": "TradingView-style charting UI. TypeScript rendering, Rust edge server, Python data service.",
+  "scripts": {
+    "build": "esbuild src/app.ts --bundle --format=esm --target=es2020 --outfile=static/js/app.js --sourcemap",
+    "watch": "npm run build -- --watch",
+    "start": "./run.sh"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  }
+}

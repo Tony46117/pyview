@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PyView — Charts</title>
+    <link rel="stylesheet" href="/static/css/style.css" />
+  </head>
+  <body class="panel-open">
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">PV</span>
+        </div>
+
+        <button id="open-search" class="symbol-button" type="button" title="Symbol search">
+          <span id="tv-symbol" class="symbol-main">XAUUSD</span>
+          <span id="tv-symbol-sub" class="symbol-sub">Gold / U.S. Dollar</span>
+          <span class="symbol-doc" aria-hidden="true">◧</span>
+        </button>
+
+        <div class="tv-menu-wrap">
+          <button id="interval-btn" class="tool-button" type="button" title="Time interval">
+            <span id="interval-label">1D</span>
+            <span class="caret">▾</span>
+          </button>
+          <div id="interval-menu" class="tv-menu" hidden>
+            <div id="interval-buttons" class="menu-column"></div>
+          </div>
+        </div>
+
+        <div class="tv-menu-wrap">
+          <button id="charttype-btn" class="tool-button" type="button" title="Chart type">
+            <span id="charttype-label">Candles</span>
+            <span class="caret">▾</span>
+          </button>
+          <div id="charttype-menu" class="tv-menu" hidden>
+            <button class="menu-item" type="button" data-charttype="candles">Candles</button>
+            <button class="menu-item" type="button" data-charttype="hollow">Hollow candles</button>
+            <button class="menu-item" type="button" data-charttype="bars">OHLC bars</button>
+            <button class="menu-item" type="button" data-charttype="line">Line</button>
+            <button class="menu-item" type="button" data-charttype="area">Area</button>
+            <button class="menu-item" type="button" data-charttype="heikin">Heikin Ashi</button>
+          </div>
+        </div>
+
+        <button id="open-indicators" class="tool-button" type="button" title="Indicators, metrics and strategies">
+          <svg class="tool-icon" viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 4-7 5 5" /><path d="M3 21h18" /></svg>
+          Indicators
+        </button>
+        <button id="open-alert" class="tool-button" type="button" title="Create alert">
+          <svg class="tool-icon" viewBox="0 0 24 24"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 8 3 8H3s3-1 3-8" /><path d="M10 21h4" /></svg>
+          Alert
+        </button>
+        <button id="replay-btn" class="tool-button" type="button" title="Bar replay">
+          <svg class="tool-icon" viewBox="0 0 24 24"><path d="M4 5l10 7-10 7z" /><path d="M18 5v14" /></svg>
+          Replay
+        </button>
+        <button id="open-factory" class="tool-button factory-button" type="button" title="Factory — globe, ticker and upcoming news">
+          <svg class="tool-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c3 3.5 3 14 0 18M12 3c-3 3.5-3 14 0 18" /></svg>
+          Factory
+        </button>
+
+        <div class="tv-separator"></div>
+
+        <button id="undo-btn" class="icon-button" type="button" title="Undo drawing (Ctrl+Z)" disabled>
+          <svg viewBox="0 0 24 24"><path d="M9 7L4 12l5 5" /><path d="M4 12h9a6 6 0 1 1 0 12h-1" /></svg>
+        </button>
+        <button id="redo-btn" class="icon-button" type="button" title="Redo drawing (Ctrl+Y)" disabled>
+          <svg viewBox="0 0 24 24"><path d="M15 7l5 5-5 5" /><path d="M20 12h-9a6 6 0 1 0 0 12h1" /></svg>
+        </button>
+
+        <div class="spacer"></div>
+
+        <button id="live-toggle" class="icon-button live" type="button" title="Live data refresh">
+          <span class="live-dot"></span>
+        </button>
+        <button id="quick-search" class="icon-button" type="button" title="Quick search (/)">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" /><path d="M16.5 16.5L21 21" /></svg>
+        </button>
+        <button id="open-settings" class="icon-button" type="button" title="Chart settings">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.06-.4.1-.8.1-1.2z" /></svg>
+        </button>
+        <button id="fullscreen" class="icon-button" type="button" title="Fullscreen">
+          <svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 15v5h-5M20 9V4h-5M4 15v5h5" /></svg>
+        </button>
+        <button id="snapshot" class="icon-button" type="button" title="Take a snapshot">
+          <svg viewBox="0 0 24 24"><path d="M4 8h3l1.5-2h7L17 8h3v12H4z" /><circle cx="12" cy="13" r="3.5" /></svg>
+        </button>
+        <button id="toggle-panel" class="icon-button" type="button" title="Right panel">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1.5" /><path d="M15 4v16" /></svg>
+        </button>
+      </header>
+
+      <main class="workspace">
+        <aside class="draw-tools" id="draw-tools" role="toolbar" aria-label="Drawing tools">
+          <button class="tool active" data-tool="cursor" type="button" title="Cursor / pan (Esc)">
+            <svg viewBox="0 0 24 24"><path d="M5 3l14 8-6 1.4L10.2 19z" /></svg>
+          </button>
+          <div class="tool-sep"></div>
+          <button class="tool" data-tool="trendline" type="button" title="Trend line">
+            <svg viewBox="0 0 24 24"><path d="M4 19L20 5" /><circle cx="4" cy="19" r="2" /><circle cx="20" cy="5" r="2" /></svg>
+          </button>
+          <button class="tool" data-tool="hline" type="button" title="Horizontal line">
+            <svg viewBox="0 0 24 24"><path d="M3 12h18" /><circle cx="12" cy="12" r="2" /></svg>
+          </button>
+          <button class="tool" data-tool="rect" type="button" title="Rectangle">
+            <svg viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12" rx="1" /></svg>
+          </button>
+          <button class="tool" data-tool="fib" type="button" title="Fibonacci retracement">
+            <svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18" /></svg>
+          </button>
+          <button class="tool" data-tool="measure" type="button" title="Measure price &amp; time">
+            <svg viewBox="0 0 24 24"><path d="M4 19L19 4M4 13v6h6M19 11V5h-6" /></svg>
+          </button>
+          <div class="tool-sep"></div>
+          <button class="tool" data-tool="eraser" type="button" title="Erase a drawing">
+            <svg viewBox="0 0 24 24"><path d="M4 15l7-7 7 7-4 4H8zM10 22h10" /></svg>
+          </button>
+          <button class="tool" id="clear-drawings" type="button" title="Remove all drawings">
+            <svg viewBox="0 0 24 24"><path d="M5 7h14M9 7V5h6v2M8 7l1 13h6l1-13" /></svg>
+          </button>
+        </aside>
+
+        <section class="chart-area">
+          <div class="chart-stack" id="chart-stack">
+            <canvas id="chart"></canvas>
+            <canvas id="chart-overlay"></canvas>
+
+            <div id="chart-message" class="chart-message" hidden></div>
+            <div class="chart-hint">Scroll = time zoom · Drag chart = pan time &amp; price · Drag price axis = scale · Wheel axis = price zoom · Double-click axis = auto</div>
+
+            <div class="chart-nav">
+              <button id="scroll-left" type="button" title="Scroll left">‹</button>
+              <button id="zoom-out" type="button" title="Zoom out">−</button>
+              <button id="zoom-in" type="button" title="Zoom in">+</button>
+              <button id="scroll-right" type="button" title="Scroll right">›</button>
+            </div>
+
+            <div id="replay-bar" class="replay-bar" hidden>
+              <span id="replay-label" class="replay-label">Replay</span>
+              <button id="replay-play" type="button" title="Play / pause">▶</button>
+              <button id="replay-step" type="button" title="Next bar">⏭</button>
+              <button id="replay-exit" type="button" title="Exit replay">Exit</button>
+            </div>
+          </div>
+
+          <div class="tv-bottom-bar">
+            <div id="range-buttons" class="tv-ranges" role="group" aria-label="Range"></div>
+            <div class="spacer"></div>
+            <span id="status" class="status">Connecting…</span>
+            <span class="tv-bottom-sep"></span>
+            <span id="tv-clock" class="tv-clock">—</span>
+            <span id="tv-tz" class="tv-tz">UTC</span>
+          </div>
+        </section>
+
+        <aside class="panel" aria-label="Watchlist and details">
+          <header class="panel-header">
+            <nav class="tabs" id="panel-tabs" aria-label="Panel tabs">
+              <button class="tab active" data-tab="watchlist" type="button">Watchlist</button>
+              <button class="tab" data-tab="indicators" type="button">Indicators</button>
+              <button class="tab" data-tab="data" type="button">Data</button>
+              <button class="tab" data-tab="summary" type="button">Summary</button>
+              <button class="tab" data-tab="alerts" type="button">Alerts</button>
+              <button class="tab" data-tab="settings" type="button">Settings</button>
+            </nav>
+            <button id="close-panel" class="icon-btn" type="button" title="Hide panel">×</button>
+          </header>
+
+          <div class="panel-body">
+            <section class="tab-pane active" data-pane="watchlist">
+              <form id="watchlist-form" class="inline-form">
+                <input id="watchlist-input" type="text" placeholder="Add symbol…" autocomplete="off" spellcheck="false" />
+                <button class="btn small primary" type="submit">Add</button>
+              </form>
+              <div class="watch-head-row"><span>Symbol</span><span>Last</span><span>Chg%</span></div>
+              <ul id="watchlist-list" class="list watchlist"></ul>
+              <p class="panel-note">Quotes refresh every 5 seconds. Click a row to load it.</p>
+            </section>
+
+            <section class="tab-pane" data-pane="indicators">
+              <section class="panel-section">
+                <h3>On chart <span id="active-count" class="badge">0</span></h3>
+                <ul id="active-list" class="list"></ul>
+              </section>
+
+              <section class="panel-section">
+                <div class="section-head">
+                  <h3>Library</h3>
+                  <button id="new-indicator" class="btn small" type="button">New script</button>
+                </div>
+                <ul id="library-list" class="list"></ul>
+              </section>
+
+              <section id="editor" class="panel-section editor">
+                <div class="section-head">
+                  <h3 id="editor-title">Script editor</h3>
+                  <button id="close-editor" class="icon-btn" type="button" title="Close editor">×</button>
+                </div>
+                <div class="field-row">
+                  <input id="indicator-name" type="text" placeholder="Indicator name" />
+                  <select id="indicator-pane" aria-label="Indicator pane">
+                    <option value="overlay">On price chart</option>
+                    <option value="separate">New pane</option>
+                  </select>
+                </div>
+
+                <div class="code-editor">
+                  <div class="line-numbers" id="line-numbers" aria-hidden="true"></div>
+                  <div class="code-layer">
+                    <pre id="code-highlight" class="code-highlight" aria-hidden="true"></pre>
+                    <textarea
+                      id="indicator-code"
+                      class="code-input"
+                      spellcheck="false"
+                      autocapitalize="off"
+                      autocomplete="off"
+                      aria-label="Indicator source code"
+                    ></textarea>
+                  </div>
+                </div>
+
+                <div id="editor-error" class="editor-error" hidden></div>
+                <div class="editor-actions">
+                  <button id="run-indicator" class="btn primary small" type="button">Run</button>
+                  <button id="save-indicator" class="btn small" type="button">Save to library</button>
+                </div>
+                <div class="snippet-row" id="snippet-row">
+                  <button class="snippet" data-snippet="input" type="button">input</button>
+                  <button class="snippet" data-snippet="plot" type="button">plot</button>
+                  <button class="snippet" data-snippet="histogram" type="button">histogram</button>
+                  <button class="snippet" data-snippet="levels" type="button">levels</button>
+                  <button class="snippet" data-snippet="marker" type="button">marker</button>
+                </div>
+                <p class="editor-note">
+                  Scripts run in your browser against <code>candles</code> with the
+                  <code>ta</code> library. Use <code>Ctrl/Cmd + Enter</code> to run.
+                </p>
+              </section>
+            </section>
+
+            <section class="tab-pane" data-pane="data">
+              <div class="section-head">
+                <h3>Bars <span id="data-count" class="badge">0</span></h3>
+                <button id="export-csv" class="btn small" type="button">Export CSV</button>
+              </div>
+              <div class="data-table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>O</th>
+                      <th>H</th>
+                      <th>L</th>
+                      <th>C</th>
+                      <th>Vol</th>
+                    </tr>
+                  </thead>
+                  <tbody id="data-body"></tbody>
+                </table>
+              </div>
+              <p class="panel-note" id="data-note"></p>
+            </section>
+
+            <section class="tab-pane" data-pane="summary">
+              <div class="summary-head">
+                <div class="gauge"><span id="summary-score">—</span><small>score</small></div>
+                <div class="summary-headline">
+                  <div id="summary-signal" class="signal-label">Waiting for data…</div>
+                  <div id="summary-detail" class="muted">Load a symbol to run the analysis.</div>
+                </div>
+              </div>
+              <div id="summary-rows" class="summary-rows"></div>
+              <h3 class="panel-subhead">Statistics</h3>
+              <div id="stats-grid" class="stats-grid"></div>
+            </section>
+
+            <section class="tab-pane" data-pane="alerts">
+              <div class="section-head">
+                <h3>Alerts</h3>
+                <button id="new-alert" class="btn small" type="button">New alert</button>
+              </div>
+              <ul id="alert-list" class="list"></ul>
+              <p class="panel-note">Alerts are checked whenever chart data refreshes. Keep this page open for them to fire.</p>
+            </section>
+
+            <section class="tab-pane" data-pane="settings">
+              <div class="settings-grid">
+                <label class="field">
+                  <span>Chart type</span>
+                  <select id="set-chart-type">
+                    <option value="candles">Candles</option>
+                    <option value="hollow">Hollow candles</option>
+                    <option value="bars">OHLC bars</option>
+                    <option value="line">Line</option>
+                    <option value="area">Area</option>
+                    <option value="heikin">Heikin Ashi</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Chart shift (bars)</span>
+                  <input id="set-chart-shift" type="number" min="0" max="60" step="1" />
+                </label>
+                <label class="field color-field">
+                  <span>Background</span>
+                  <input type="color" id="set-background" />
+                </label>
+                <label class="field color-field">
+                  <span>Grid color</span>
+                  <input type="color" id="set-grid-color" />
+                </label>
+                <label class="field color-field">
+                  <span>Body up</span>
+                  <input type="color" id="set-up-color" />
+                </label>
+                <label class="field color-field">
+                  <span>Body down</span>
+                  <input type="color" id="set-down-color" />
+                </label>
+                <label class="field color-field">
+                  <span>Border up</span>
+                  <input type="color" id="set-up-border-color" />
+                </label>
+                <label class="field color-field">
+                  <span>Border down</span>
+                  <input type="color" id="set-down-border-color" />
+                </label>
+                <label class="field color-field">
+                  <span>Wick up</span>
+                  <input type="color" id="set-up-wick-color" />
+                </label>
+                <label class="field color-field">
+                  <span>Wick down</span>
+                  <input type="color" id="set-down-wick-color" />
+                </label>
+                <label class="field color-field">
+                  <span>Line color</span>
+                  <input type="color" id="set-line-color" />
+                </label>
+              </div>
+              <div class="check-list">
+                <label class="check"><input type="checkbox" id="set-grid" /> Show grid</label>
+                <label class="check"><input type="checkbox" id="set-border-visible" /> Candle borders</label>
+                <label class="check"><input type="checkbox" id="set-wick-visible" /> Candle wicks</label>
+                <label class="check"><input type="checkbox" id="set-log" /> Logarithmic price scale</label>
+                <label class="check"><input type="checkbox" id="set-live" /> Live refresh</label>
+              </div>
+              <div class="settings-actions">
+                <button id="refresh" class="btn small" type="button">Refresh data</button>
+                <button id="reset-view" class="btn small" type="button">Reset chart view</button>
+                <button id="settings-reset-scale" class="btn small" type="button">Reset price scale</button>
+                <button id="settings-clear-drawings" class="btn small" type="button">Clear drawings</button>
+              </div>
+              <p class="panel-note">
+                Settings, indicators, scripts, drawings and the watchlist are saved to this machine
+                (workspace.json) and to your browser, so they survive restarts.
+              </p>
+            </section>
+          </div>
+
+          <div class="tv-details" id="tv-details">
+            <div class="tv-details-head">
+              <div id="detail-avatar" class="tv-symbol-avatar">XAU</div>
+              <div class="tv-details-title">
+                <strong id="detail-symbol">XAUUSD</strong>
+                <span id="detail-name">Gold / U.S. Dollar</span>
+              </div>
+              <span id="detail-type" class="tv-badge">Commodity</span>
+            </div>
+
+            <div class="tv-details-price-row">
+              <span id="quote-price" class="tv-details-price">—</span>
+              <span id="quote-change" class="quote-change"></span>
+            </div>
+            <div id="quote-name" class="tv-details-sub"></div>
+            <div id="detail-badge" class="tv-market-badge">—</div>
+
+            <div id="detail-stats" class="tv-detail-stats"></div>
+
+            <div class="tv-detail-section">
+              <h4>Performance</h4>
+              <div id="detail-performance" class="tv-perf"></div>
+            </div>
+
+            <div class="tv-detail-section">
+              <h4>Technicals</h4>
+              <div id="detail-technicals" class="tv-technicals"></div>
+            </div>
+          </div>
+        </aside>
+      </main>
+
+      <div id="search-overlay" class="tv-overlay" hidden>
+        <div class="tv-search-modal" role="dialog" aria-label="Symbol search">
+          <div class="tv-search-input">
+            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" /><path d="M16.5 16.5L21 21" /></svg>
+            <input
+              id="symbol-input"
+              type="text"
+              placeholder="Search symbol — XAUUSD, EURUSD, BTC-USD"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Symbol search"
+            />
+            <span class="tv-esc">ESC</span>
+          </div>
+          <div id="search-results" class="tv-search-results"></div>
+          <div class="tv-search-footer">Type a ticker and press Enter · Esc to close</div>
+        </div>
+      </div>
+
+      <div id="alert-modal" class="tv-overlay" hidden>
+        <div class="tv-modal" role="dialog" aria-label="Create alert">
+          <div class="tv-modal-head">
+            <h3>Create alert</h3>
+            <button id="close-alert" class="icon-btn" type="button" title="Close">×</button>
+          </div>
+          <div class="tv-modal-body">
+            <div class="alert-symbol" id="alert-symbol">XAUUSD</div>
+            <label class="field">
+              <span>Condition</span>
+              <select id="alert-direction">
+                <option value="above">Crossing up</option>
+                <option value="below">Crossing down</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Price</span>
+              <input id="alert-price" type="number" step="any" placeholder="0.00" />
+            </label>
+            <div class="tv-modal-actions">
+              <button id="create-alert" class="btn primary" type="button">Create alert</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="factory-modal" class="factory-overlay" hidden>
+        <div class="factory-shell" role="dialog" aria-label="Factory news globe">
+          <header class="factory-head">
+            <div class="factory-title">
+              <span class="factory-mark">F</span>
+              <div>
+                <strong>Factory</strong>
+                <span>Forex news globe · live calendar</span>
+              </div>
+            </div>
+            <div class="factory-head-meta">
+              <span id="factory-source">Connecting…</span>
+              <span id="factory-clock">—</span>
+              <button id="close-factory" class="icon-btn" type="button" title="Close Factory">×</button>
+            </div>
+          </header>
+          <div class="factory-stage">
+            <div class="factory-globe-wrap">
+              <canvas id="factory-globe"></canvas>
+              <div class="factory-globe-hint">Drag to spin · scroll to zoom · red = high-impact currency</div>
+              <div id="factory-globe-tip" class="factory-globe-tip" hidden></div>
+            </div>
+            <aside class="factory-side">
+              <div class="factory-side-head">
+                <span>Upcoming news</span>
+                <span id="factory-count" class="factory-count">—</span>
+              </div>
+              <div id="factory-news" class="factory-news"></div>
+            </aside>
+          </div>
+          <footer class="factory-ticker">
+            <span class="factory-ticker-label">LIVE</span>
+            <div class="factory-ticker-viewport">
+              <div id="factory-ticker-track" class="factory-ticker-track"></div>
+            </div>
+          </footer>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/static/js/app.js"></script>
+  </body>
+</html>
