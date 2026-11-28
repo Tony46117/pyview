@@ -261,34 +261,64 @@ function drawingBucket(key) {
   return Array.isArray(bucket) ? bucket : [];
 }
 
-/** Shared positions plus anything drawn on the current interval, by id. */
+/**
+ * Positions plus anything drawn on the current interval, by id. Positions are
+ * symbol-wide, so every saved copy is included no matter which timeframe
+ * bucket it was written to by an older build. Non-position drawings stay
+ * scoped to the interval they were drawn on.
+ */
 function drawingsForCurrent() {
-  const shared = drawingBucket(sharedDrawingKey());
-  const local = drawingBucket(drawingKey());
-  const ids = new Set(shared.map((drawing) => drawing.id));
-  return [...shared, ...local.filter((drawing) => !ids.has(drawing.id))];
+  const out = [];
+  const ids = new Set();
+  for (const [key, list] of Object.entries(state.drawings)) {
+    if (!Array.isArray(list) || key.split('|')[0] !== state.symbol) continue;
+    const current = key === drawingKey();
+    for (const drawing of list) {
+      if (!drawing || ids.has(drawing.id)) continue;
+      const position = isPositionDrawing(drawing);
+      if (!position && !current) continue;
+      // A position saved by an older build has no timestamp yet. Its bar index
+      // is only meaningful on the interval it was stored under, so it must not
+      // adopt a candle from another interval's data (that would permanently
+      // capture the wrong time). It appears everywhere once its own interval
+      // has loaded it and stamped it.
+      if (position && !current && !Number.isFinite(drawing.p1?.time)) continue;
+      ids.add(drawing.id);
+      out.push(drawing);
+    }
+  }
+  return out;
 }
 
 function syncChartDrawings() {
   chart.setDrawings(drawingsForCurrent());
 }
 
-// A position saved by an older build sits in a per-interval bucket without a
-// timestamp. Once it is loaded (so it can adopt its candle), move it into the
-// shared bucket so it shows on every timeframe from then on.
+// A position saved by an older build sits in a per-interval bucket. Once it is
+// loaded (so it can adopt its candle timestamp), consolidate every copy into
+// the shared bucket and drop the per-interval duplicates.
 function adoptSharedPositions() {
-  const localKey = drawingKey();
-  const local = drawingBucket(localKey);
-  if (!local.some(isPositionDrawing)) return;
-  const positions = local.filter(isPositionDrawing).filter((drawing) => Number.isFinite(drawing.p1?.time));
-  if (!positions.length) return;
   const sharedKey = sharedDrawingKey();
-  const shared = drawingBucket(sharedKey);
+  const shared = drawingBucket(sharedKey).slice();
   const ids = new Set(shared.map((drawing) => drawing.id));
-  state.drawings[sharedKey] = [...positions.filter((drawing) => !ids.has(drawing.id)), ...shared];
-  const rest = local.filter((drawing) => !positions.includes(drawing));
-  if (rest.length) state.drawings[localKey] = rest;
-  else delete state.drawings[localKey];
+  let changed = false;
+  for (const key of Object.keys(state.drawings)) {
+    if (key === sharedKey || key.split('|')[0] !== state.symbol) continue;
+    const list = Array.isArray(state.drawings[key]) ? state.drawings[key] : [];
+    const positions = list.filter(isPositionDrawing).filter((drawing) => Number.isFinite(drawing.p1?.time));
+    if (!positions.length) continue;
+    for (const drawing of positions) {
+      if (ids.has(drawing.id)) continue;
+      ids.add(drawing.id);
+      shared.push(drawing);
+    }
+    const rest = list.filter((drawing) => !positions.includes(drawing));
+    if (rest.length) state.drawings[key] = rest;
+    else delete state.drawings[key];
+    changed = true;
+  }
+  if (!changed) return;
+  state.drawings[sharedKey] = shared;
   syncChartDrawings();
   saveDrawings();
 }
@@ -3121,6 +3151,16 @@ function setupChartCallbacks() {
     }
     if (positions.length) state.drawings[sharedKey] = positions;
     else delete state.drawings[sharedKey];
+    // One copy of a position is enough: strip the per-interval duplicates an
+    // older workspace may still hold, so the same trade cannot be saved twice.
+    for (const key of Object.keys(state.drawings)) {
+      if (key === sharedKey || key.split('|')[0] !== state.symbol) continue;
+      const list = state.drawings[key];
+      if (!Array.isArray(list)) continue;
+      const rest = list.filter((drawing) => !isPositionDrawing(drawing));
+      if (rest.length) state.drawings[key] = rest;
+      else delete state.drawings[key];
+    }
     if (locals.length) state.drawings[localKey] = locals;
     else delete state.drawings[localKey];
     saveDrawings();

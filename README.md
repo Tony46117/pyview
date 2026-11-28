@@ -156,12 +156,19 @@ Beyond trend line, horizontal line, rectangle, Fibonacci and measure:
   the remainder is dimmed, a vertical line plus a `TP`/`SL` badge appears at the
   filled level, and the caption shows the realised result instead of a live
   PnL. If one candle touches both levels the stop is assumed to have filled
-  first, because the intra-bar order is unknowable.
-- **Positions survive every timeframe** — anchors are stored as timestamps, so
-  a trade drawn on 1D is the same trade on 1H or 5m and after loading a longer
-  range: the chart re-finds its entry candle instead of reusing a bar number.
-  Positions are saved once per symbol and shown on every interval; other
-  drawings stay scoped to the interval they were drawn on.
+  first, because the intra-bar order is unknowable. When the whole trade fits
+  inside one bar of a coarser interval (1D/1W), that bar is judged instead of
+  reporting no result.
+- **Positions survive every timeframe** — a position is painted from its stored
+  timestamps on every frame, never from a cached bar number: new candles, more
+  history and interval switches cannot push it onto a different candle. The bar
+  index is just a cache next to the timestamp. A trade shorter than one bar of
+  the current interval still gets a visible, draggable box. Positions are saved
+  once per symbol and shown on every interval; other drawings stay scoped to
+  the interval they were drawn on. Workspaces written by older builds save a
+  position under the interval it was drawn on: it is stamped with that
+  interval's candle time on load and consolidated into the symbol-wide bucket,
+  so its old copies cannot show up twice or jump on other timeframes.
 - **Fixed Range Volume Profile** — drag a time range; volume is binned over the
   prices that range traded (each bar's volume spread across its high-low), with
   a point-of-control line and the value area (VAH/VAL, 70% by default). Select

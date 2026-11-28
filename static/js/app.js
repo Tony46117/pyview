@@ -1313,10 +1313,10 @@ var Chart = class {
   drawDrawing(ctx, drawing, geom, selected) {
     const { xOf, toY } = geom;
     const colour = selected ? "#ffffff" : COLORS.drawing;
-    const x1 = xOf(drawing.p1.index);
+    const x1 = xOf(this.anchorIndex(drawing.p1));
     const y1 = toY(drawing.p1.price);
     const p2 = drawing.p2 || drawing.p1;
-    const x2 = xOf(p2.index);
+    const x2 = xOf(this.anchorIndex(p2));
     const y2 = toY(p2.price);
     ctx.lineWidth = selected ? 2 : 1.4;
     ctx.strokeStyle = colour;
@@ -1347,7 +1347,7 @@ var Chart = class {
       if (drawing.type === "measure") {
         const diff = p2.price - drawing.p1.price;
         const pct = drawing.p1.price ? diff / drawing.p1.price * 100 : 0;
-        const bars = Math.round(p2.index - drawing.p1.index);
+        const bars = Math.round(this.anchorIndex(p2) - this.anchorIndex(drawing.p1));
         const sign = diff >= 0 ? "+" : "";
         const lines = [
           `${sign}${this.priceLabel(diff)} (${sign}${pct.toFixed(2)}%)`,
@@ -1603,8 +1603,10 @@ var Chart = class {
   volumeProfile(drawing) {
     if (!this.count) return null;
     const other = drawing.p2 || drawing.p1;
-    const first = Math.round(Math.min(drawing.p1.index, other.index));
-    const last2 = Math.round(Math.max(drawing.p1.index, other.index));
+    const start = this.anchorIndex(drawing.p1);
+    const finish = this.anchorIndex(other);
+    const first = Math.round(Math.min(start, finish));
+    const last2 = Math.round(Math.max(start, finish));
     const from = clamp(first, 0, this.count - 1);
     const to = clamp(last2, 0, this.count - 1);
     if (to - from < 1) return null;
@@ -1730,6 +1732,20 @@ var Chart = class {
     const span = this.times[next] - this.times[index];
     return index + (span > 0 ? clamp((time - this.times[index]) / span, 0, 1) : 0);
   }
+  /**
+   * Bar index a drawing anchor should be painted at. The timestamp is the
+   * source of truth: the stored index is only a cache for the data set that
+   * was loaded when it was last written, so painting looks the time up on
+   * every frame instead of trusting a number that the candles can invalidate.
+   */
+  anchorIndex(point) {
+    if (!point) return 0;
+    if (Number.isFinite(point.time)) {
+      const index = this.indexForTime(point.time);
+      if (index !== null) return index;
+    }
+    return Number.isFinite(point.index) ? point.index : 0;
+  }
   /** Timestamp of a bar index, extrapolated when the index is off the data. */
   timeAt(index) {
     if (!this.count || !Number.isFinite(index)) return null;
@@ -1783,10 +1799,10 @@ var Chart = class {
     if (!geom || !this.drawings.length) return null;
     for (let i = this.drawings.length - 1; i >= 0; i--) {
       const drawing = this.drawings[i];
-      const x1 = geom.xOf(drawing.p1.index);
+      const x1 = geom.xOf(this.anchorIndex(drawing.p1));
       const y1 = geom.toY(drawing.p1.price);
       const point = drawing.p2 || drawing.p1;
-      const x2 = geom.xOf(point.index);
+      const x2 = geom.xOf(this.anchorIndex(point));
       const y2 = geom.toY(point.price);
       if (drawing.type === "hline") {
         if (Math.abs(y - y1) <= 5) return drawing;
@@ -1833,7 +1849,7 @@ var Chart = class {
       const risk = dragged > span * 0.015 ? dragged : Math.max(span * 0.08, Math.abs(entry) * 1e-5);
       const stop = long ? entry - risk : entry + risk;
       drawing.levels = { entry, stop, target: long ? entry + risk * 2 : entry - risk * 2 };
-      const start = drawing.p1.index;
+      const start = this.anchorIndex(drawing.p1);
       const viewEnd = geom ? geom.offset + geom.count - 1 : start + POSITION_BARS;
       const end = clamp(Math.min(start + POSITION_BARS, viewEnd - 1), start + 2, start + POSITION_BARS);
       drawing.p2 = { index: end, time: this.timeAt(end), price: stop };
@@ -1867,14 +1883,18 @@ var Chart = class {
   }
   /** Pixel span of a position box: the entry bar to its draggable right edge. */
   positionBounds(drawing, geom) {
-    const startIndex = drawing.p1.index;
-    const rawEnd = drawing.p2 && Number.isFinite(drawing.p2.index) ? drawing.p2.index : startIndex + POSITION_BARS;
+    const startIndex = this.anchorIndex(drawing.p1);
+    const rawEnd = drawing.p2 ? this.anchorIndex(drawing.p2) : startIndex + POSITION_BARS;
     const endIndex = rawEnd > startIndex ? rawEnd : startIndex + 1;
+    const left = geom.xOf(startIndex);
+    const right = geom.xOf(endIndex);
     return {
       startIndex,
       endIndex,
-      left: geom.xOf(startIndex),
-      right: geom.xOf(endIndex)
+      left,
+      // A trade shorter than one bar of the current timeframe still has to be
+      // visible and draggable instead of collapsing to a zero-width line.
+      right: Math.max(right, left + 8)
     };
   }
   positionSettings(drawing) {
@@ -1888,11 +1908,20 @@ var Chart = class {
    */
   positionOutcome(drawing, levels = this.positionLevels(drawing)) {
     if (!levels || !this.count) return null;
-    const startIndex = Number.isFinite(drawing.p1?.index) ? drawing.p1.index : 0;
-    const endIndex = Number.isFinite(drawing.p2?.index) ? drawing.p2.index : startIndex + POSITION_BARS;
-    const from = Math.max(0, Math.floor(startIndex) + 1);
-    const to = Math.min(this.count - 1, Math.floor(endIndex));
-    if (to < from) return null;
+    const startIndex = this.anchorIndex(drawing.p1);
+    const endIndex = drawing.p2 ? this.anchorIndex(drawing.p2) : startIndex + POSITION_BARS;
+    const startBar = Math.floor(startIndex);
+    const endBar = Math.floor(endIndex);
+    let from;
+    let to;
+    if (endBar === startBar && startBar >= 0 && startBar < this.count) {
+      from = startBar;
+      to = startBar;
+    } else {
+      from = Math.max(0, startBar + 1);
+      to = Math.min(this.count - 1, endBar);
+      if (to < from) return null;
+    }
     const long = drawing.type === "longpos";
     const key = `${from}|${to}|${this.count}|${levels.entry}|${levels.stop}|${levels.target}|${this.high[to]}|${this.low[to]}`;
     const cached = this.outcomeCache.get(drawing);
@@ -1967,8 +1996,7 @@ var Chart = class {
         price: next.stop
       };
       if (!Number.isFinite(drawing.p2.time)) {
-        const fallback = Number.isFinite(drawing.p1.index) ? drawing.p1.index + POSITION_BARS : 0;
-        drawing.p2.time = this.timeAt(fallback);
+        drawing.p2.time = this.timeAt(this.anchorIndex(drawing.p1) + POSITION_BARS);
       }
     }
     this.emitDrawings();
@@ -1979,16 +2007,18 @@ var Chart = class {
     if (!geom) return null;
     if (drawing.type === "frvp") {
       const other = drawing.p2 || drawing.p1;
-      const left = geom.xOf(Math.min(drawing.p1.index, other.index));
-      const right = geom.xOf(Math.max(drawing.p1.index, other.index));
+      const start = this.anchorIndex(drawing.p1);
+      const finish = this.anchorIndex(other);
+      const left = geom.xOf(Math.min(start, finish));
+      const right = geom.xOf(Math.max(start, finish));
       if (point.x < left - 9 || point.x > right + 9) return null;
       return {
         drawingId: drawing.id,
         handle: point.x <= left + 7 ? "left" : point.x >= right - 7 ? "right" : "body",
         originX: point.x,
         originY: point.y,
-        originIndex: Math.min(drawing.p1.index, other.index),
-        originEnd: Math.max(drawing.p1.index, other.index),
+        originIndex: Math.min(start, finish),
+        originEnd: Math.max(start, finish),
         origin: null,
         moved: false
       };
@@ -2005,7 +2035,7 @@ var Chart = class {
       handle,
       originX: point.x,
       originY: point.y,
-      originIndex: drawing.p1.index,
+      originIndex: this.anchorIndex(drawing.p1),
       originEnd: span.endIndex,
       origin: { ...levels },
       moved: false
@@ -2069,7 +2099,7 @@ var Chart = class {
     }
     const minBars = 1;
     const bars = dx / Math.max(1e-4, geom.barWidth);
-    let startIndex = drag.originIndex ?? drawing.p1.index;
+    let startIndex = drag.originIndex ?? this.anchorIndex(drawing.p1);
     let endIndex = drag.originEnd ?? startIndex + POSITION_BARS;
     if (drag.handle === "body") {
       startIndex += bars;
@@ -5792,27 +5822,47 @@ function drawingBucket(key) {
   return Array.isArray(bucket) ? bucket : [];
 }
 function drawingsForCurrent() {
-  const shared = drawingBucket(sharedDrawingKey());
-  const local = drawingBucket(drawingKey());
-  const ids = new Set(shared.map((drawing) => drawing.id));
-  return [...shared, ...local.filter((drawing) => !ids.has(drawing.id))];
+  const out = [];
+  const ids = /* @__PURE__ */ new Set();
+  for (const [key, list] of Object.entries(state.drawings)) {
+    if (!Array.isArray(list) || key.split("|")[0] !== state.symbol) continue;
+    const current = key === drawingKey();
+    for (const drawing of list) {
+      if (!drawing || ids.has(drawing.id)) continue;
+      const position = isPositionDrawing(drawing);
+      if (!position && !current) continue;
+      if (position && !current && !Number.isFinite(drawing.p1?.time)) continue;
+      ids.add(drawing.id);
+      out.push(drawing);
+    }
+  }
+  return out;
 }
 function syncChartDrawings() {
   chart.setDrawings(drawingsForCurrent());
 }
 function adoptSharedPositions() {
-  const localKey = drawingKey();
-  const local = drawingBucket(localKey);
-  if (!local.some(isPositionDrawing)) return;
-  const positions = local.filter(isPositionDrawing).filter((drawing) => Number.isFinite(drawing.p1?.time));
-  if (!positions.length) return;
   const sharedKey = sharedDrawingKey();
-  const shared = drawingBucket(sharedKey);
+  const shared = drawingBucket(sharedKey).slice();
   const ids = new Set(shared.map((drawing) => drawing.id));
-  state.drawings[sharedKey] = [...positions.filter((drawing) => !ids.has(drawing.id)), ...shared];
-  const rest = local.filter((drawing) => !positions.includes(drawing));
-  if (rest.length) state.drawings[localKey] = rest;
-  else delete state.drawings[localKey];
+  let changed = false;
+  for (const key of Object.keys(state.drawings)) {
+    if (key === sharedKey || key.split("|")[0] !== state.symbol) continue;
+    const list = Array.isArray(state.drawings[key]) ? state.drawings[key] : [];
+    const positions = list.filter(isPositionDrawing).filter((drawing) => Number.isFinite(drawing.p1?.time));
+    if (!positions.length) continue;
+    for (const drawing of positions) {
+      if (ids.has(drawing.id)) continue;
+      ids.add(drawing.id);
+      shared.push(drawing);
+    }
+    const rest = list.filter((drawing) => !positions.includes(drawing));
+    if (rest.length) state.drawings[key] = rest;
+    else delete state.drawings[key];
+    changed = true;
+  }
+  if (!changed) return;
+  state.drawings[sharedKey] = shared;
   syncChartDrawings();
   saveDrawings();
 }
@@ -8299,6 +8349,14 @@ function setupChartCallbacks() {
     }
     if (positions.length) state.drawings[sharedKey] = positions;
     else delete state.drawings[sharedKey];
+    for (const key of Object.keys(state.drawings)) {
+      if (key === sharedKey || key.split("|")[0] !== state.symbol) continue;
+      const list2 = state.drawings[key];
+      if (!Array.isArray(list2)) continue;
+      const rest = list2.filter((drawing) => !isPositionDrawing(drawing));
+      if (rest.length) state.drawings[key] = rest;
+      else delete state.drawings[key];
+    }
     if (locals.length) state.drawings[localKey] = locals;
     else delete state.drawings[localKey];
     saveDrawings();

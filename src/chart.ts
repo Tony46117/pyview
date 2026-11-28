@@ -1519,10 +1519,10 @@ export class Chart {
   drawDrawing(ctx, drawing, geom, selected) {
     const { xOf, toY } = geom;
     const colour = selected ? '#ffffff' : COLORS.drawing;
-    const x1 = xOf(drawing.p1.index);
+    const x1 = xOf(this.anchorIndex(drawing.p1));
     const y1 = toY(drawing.p1.price);
     const p2 = drawing.p2 || drawing.p1;
-    const x2 = xOf(p2.index);
+    const x2 = xOf(this.anchorIndex(p2));
     const y2 = toY(p2.price);
     ctx.lineWidth = selected ? 2 : 1.4;
     ctx.strokeStyle = colour;
@@ -1555,7 +1555,7 @@ export class Chart {
       if (drawing.type === 'measure') {
         const diff = p2.price - drawing.p1.price;
         const pct = drawing.p1.price ? (diff / drawing.p1.price) * 100 : 0;
-        const bars = Math.round(p2.index - drawing.p1.index);
+        const bars = Math.round(this.anchorIndex(p2) - this.anchorIndex(drawing.p1));
         const sign = diff >= 0 ? '+' : '';
         const lines = [
           `${sign}${this.priceLabel(diff)} (${sign}${pct.toFixed(2)}%)`,
@@ -1851,8 +1851,10 @@ export class Chart {
   volumeProfile(drawing) {
     if (!this.count) return null;
     const other = drawing.p2 || drawing.p1;
-    const first = Math.round(Math.min(drawing.p1.index, other.index));
-    const last = Math.round(Math.max(drawing.p1.index, other.index));
+    const start = this.anchorIndex(drawing.p1);
+    const finish = this.anchorIndex(other);
+    const first = Math.round(Math.min(start, finish));
+    const last = Math.round(Math.max(start, finish));
     const from = clamp(first, 0, this.count - 1);
     const to = clamp(last, 0, this.count - 1);
     if (to - from < 1) return null;
@@ -1986,6 +1988,21 @@ export class Chart {
     return index + (span > 0 ? clamp((time - this.times[index]) / span, 0, 1) : 0);
   }
 
+  /**
+   * Bar index a drawing anchor should be painted at. The timestamp is the
+   * source of truth: the stored index is only a cache for the data set that
+   * was loaded when it was last written, so painting looks the time up on
+   * every frame instead of trusting a number that the candles can invalidate.
+   */
+  anchorIndex(point) {
+    if (!point) return 0;
+    if (Number.isFinite(point.time)) {
+      const index = this.indexForTime(point.time);
+      if (index !== null) return index;
+    }
+    return Number.isFinite(point.index) ? point.index : 0;
+  }
+
   /** Timestamp of a bar index, extrapolated when the index is off the data. */
   timeAt(index) {
     if (!this.count || !Number.isFinite(index)) return null;
@@ -2045,10 +2062,10 @@ export class Chart {
     if (!geom || !this.drawings.length) return null;
     for (let i = this.drawings.length - 1; i >= 0; i--) {
       const drawing = this.drawings[i];
-      const x1 = geom.xOf(drawing.p1.index);
+      const x1 = geom.xOf(this.anchorIndex(drawing.p1));
       const y1 = geom.toY(drawing.p1.price);
       const point = drawing.p2 || drawing.p1;
-      const x2 = geom.xOf(point.index);
+      const x2 = geom.xOf(this.anchorIndex(point));
       const y2 = geom.toY(point.price);
       if (drawing.type === 'hline') {
         if (Math.abs(y - y1) <= 5) return drawing;
@@ -2111,7 +2128,7 @@ export class Chart {
       // Keep the default projection inside the visible plot when the trade is
       // placed on the newest candle, so its right edge is there to grab instead
       // of sitting off-screen behind the price axis.
-      const start = drawing.p1.index;
+      const start = this.anchorIndex(drawing.p1);
       const viewEnd = geom ? geom.offset + geom.count - 1 : start + POSITION_BARS;
       const end = clamp(Math.min(start + POSITION_BARS, viewEnd - 1), start + 2, start + POSITION_BARS);
       drawing.p2 = { index: end, time: this.timeAt(end), price: stop };
@@ -2149,14 +2166,18 @@ export class Chart {
 
   /** Pixel span of a position box: the entry bar to its draggable right edge. */
   positionBounds(drawing, geom) {
-    const startIndex = drawing.p1.index;
-    const rawEnd = drawing.p2 && Number.isFinite(drawing.p2.index) ? drawing.p2.index : startIndex + POSITION_BARS;
+    const startIndex = this.anchorIndex(drawing.p1);
+    const rawEnd = drawing.p2 ? this.anchorIndex(drawing.p2) : startIndex + POSITION_BARS;
     const endIndex = rawEnd > startIndex ? rawEnd : startIndex + 1;
+    const left = geom.xOf(startIndex);
+    const right = geom.xOf(endIndex);
     return {
       startIndex,
       endIndex,
-      left: geom.xOf(startIndex),
-      right: geom.xOf(endIndex),
+      left,
+      // A trade shorter than one bar of the current timeframe still has to be
+      // visible and draggable instead of collapsing to a zero-width line.
+      right: Math.max(right, left + 8),
     };
   }
 
@@ -2172,15 +2193,23 @@ export class Chart {
    */
   positionOutcome(drawing, levels = this.positionLevels(drawing)) {
     if (!levels || !this.count) return null;
-    const startIndex = Number.isFinite(drawing.p1?.index) ? drawing.p1.index : 0;
-    const endIndex = Number.isFinite(drawing.p2?.index)
-      ? drawing.p2.index
-      : startIndex + POSITION_BARS;
+    const startIndex = this.anchorIndex(drawing.p1);
+    const endIndex = drawing.p2 ? this.anchorIndex(drawing.p2) : startIndex + POSITION_BARS;
+    const startBar = Math.floor(startIndex);
+    const endBar = Math.floor(endIndex);
     // The entry bar itself traded before the order existed, so detection starts
-    // on the next bar.
-    const from = Math.max(0, Math.floor(startIndex) + 1);
-    const to = Math.min(this.count - 1, Math.floor(endIndex));
-    if (to < from) return null;
+    // on the next bar. The entry bar is only judged when the trade's whole life
+    // fits inside it (a short trade on 1D/1W), where there is no next bar.
+    let from;
+    let to;
+    if (endBar === startBar && startBar >= 0 && startBar < this.count) {
+      from = startBar;
+      to = startBar;
+    } else {
+      from = Math.max(0, startBar + 1);
+      to = Math.min(this.count - 1, endBar);
+      if (to < from) return null;
+    }
     const long = drawing.type === 'longpos';
     const key = `${from}|${to}|${this.count}|${levels.entry}|${levels.stop}|${levels.target}|${this.high[to]}|${this.low[to]}`;
     const cached = this.outcomeCache.get(drawing);
@@ -2260,10 +2289,7 @@ export class Chart {
         price: next.stop,
       };
       if (!Number.isFinite(drawing.p2.time)) {
-        const fallback = Number.isFinite(drawing.p1.index)
-          ? drawing.p1.index + POSITION_BARS
-          : 0;
-        drawing.p2.time = this.timeAt(fallback);
+        drawing.p2.time = this.timeAt(this.anchorIndex(drawing.p1) + POSITION_BARS);
       }
     }
     this.emitDrawings();
@@ -2277,16 +2303,18 @@ export class Chart {
     // its body slides the whole profile, with the price span re-derived.
     if (drawing.type === 'frvp') {
       const other = drawing.p2 || drawing.p1;
-      const left = geom.xOf(Math.min(drawing.p1.index, other.index));
-      const right = geom.xOf(Math.max(drawing.p1.index, other.index));
+      const start = this.anchorIndex(drawing.p1);
+      const finish = this.anchorIndex(other);
+      const left = geom.xOf(Math.min(start, finish));
+      const right = geom.xOf(Math.max(start, finish));
       if (point.x < left - 9 || point.x > right + 9) return null;
       return {
         drawingId: drawing.id,
         handle: point.x <= left + 7 ? 'left' : point.x >= right - 7 ? 'right' : 'body',
         originX: point.x,
         originY: point.y,
-        originIndex: Math.min(drawing.p1.index, other.index),
-        originEnd: Math.max(drawing.p1.index, other.index),
+        originIndex: Math.min(start, finish),
+        originEnd: Math.max(start, finish),
         origin: null,
         moved: false,
       };
@@ -2316,7 +2344,7 @@ export class Chart {
       handle,
       originX: point.x,
       originY: point.y,
-      originIndex: drawing.p1.index,
+      originIndex: this.anchorIndex(drawing.p1),
       originEnd: span.endIndex,
       origin: { ...levels },
       moved: false,
@@ -2383,7 +2411,7 @@ export class Chart {
     // entry bar, and the right grip stretches or shrinks the projection.
     const minBars = 1;
     const bars = dx / Math.max(0.0001, geom.barWidth);
-    let startIndex = drag.originIndex ?? drawing.p1.index;
+    let startIndex = drag.originIndex ?? this.anchorIndex(drawing.p1);
     let endIndex = drag.originEnd ?? startIndex + POSITION_BARS;
     if (drag.handle === 'body') {
       startIndex += bars;
