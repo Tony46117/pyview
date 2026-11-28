@@ -1,0 +1,57 @@
+name: Deploy to Cloudflare
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-cloudflare
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build the chart bundle
+        run: npm run build
+
+      - name: Assemble the static bundle
+        run: npm run build:cloudflare
+
+      - name: Publish the Worker
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy
+
+      - name: Smoke test the deployment
+        run: |
+          set -euo pipefail
+          base="https://pyview.toxicmuchacho.workers.dev"
+          paths=(
+            "/health"
+            "/api/meta"
+            "/api/history?symbol=BTC-USD&interval=1d&range=6mo"
+            "/api/quotes?symbols=BTC-USD,XAUUSD"
+            "/api/workspace"
+            "/static/js/app.js"
+          )
+          for path in "${paths[@]}"; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$base$path")
+            echo "$code  $path"
+            test "$code" = "200"
+          done

@@ -7,6 +7,10 @@
       content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
     />
     <title>PyView — Charts</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232962ff'/%3E%3Cpath d='M8 22l5-7 4 4 7-9' stroke='%23fff' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+    />
     <link rel="stylesheet" href="/static/css/style.css" />
   </head>
   <body class="panel-open">
@@ -174,6 +178,7 @@
             <nav class="tabs" id="panel-tabs" aria-label="Panel tabs">
               <button class="tab active" data-tab="watchlist" type="button">Watchlist</button>
               <button class="tab" data-tab="indicators" type="button">Indicators</button>
+              <button class="tab" data-tab="objects" type="button">Objects</button>
               <button class="tab" data-tab="summary" type="button">Summary</button>
               <button class="tab" data-tab="alerts" type="button">Alerts</button>
               <button class="tab" data-tab="settings" type="button">Settings</button>
@@ -250,6 +255,22 @@
                   Scripts run in your browser against <code>candles</code> with the
                   <code>ta</code> library. Use <code>Ctrl/Cmd + Enter</code> to run.
                 </p>
+              </section>
+            </section>
+
+            <section class="tab-pane" data-pane="objects">
+              <section class="panel-section">
+                <h3>Drawings <span id="objects-drawing-count" class="badge">0</span></h3>
+                <ul id="objects-drawing-list" class="list"></ul>
+                <p class="panel-note">
+                  Tap a drawing to edit it. Lock a drawing to keep it in place while you work around it.
+                </p>
+              </section>
+
+              <section class="panel-section">
+                <h3>Indicators <span id="objects-indicator-count" class="badge">0</span></h3>
+                <ul id="objects-indicator-list" class="list"></ul>
+                <p class="panel-note">Open any study to edit its inputs, plot colours and line widths.</p>
               </section>
             </section>
 
@@ -429,7 +450,11 @@
           <div class="tv-modal-body">
             <div id="drawing-modal-body" class="indicator-modal-body"></div>
             <div class="tv-modal-actions indicator-modal-actions">
+              <label class="check"
+                ><input type="checkbox" id="drawing-modal-lock" /> Lock</label
+              >
               <span class="spacer"></span>
+              <button id="drawing-modal-duplicate" class="btn small" type="button">Duplicate</button>
               <button id="drawing-modal-remove" class="btn small" type="button">Remove</button>
               <button id="drawing-modal-done" class="btn primary small" type="button">Done</button>
             </div>

@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pyview",
+  "main": "cloudflare/worker.js",
+  "compatibility_date": "2026-11-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "WORKSPACE",
+      "id": "e93f9179e8cc42599ceaab69d4e9cd69"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "TAPE", "class_name": "SynthTape" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SynthTape"] }]
+}

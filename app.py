@@ -18,6 +18,8 @@ from pathlib import Path
 import pandas as pd
 import requests
 import yfinance as yf
+
+import deriv_feed
 from flask import Flask, Response, jsonify, request, stream_with_context
 from urllib.parse import urlencode
 
@@ -142,7 +144,7 @@ SEARCH_CACHE_TTL = 600
 NEWS_CACHE_TTL = 600
 INTRADAY_INTERVALS = {"1m", "5m", "15m", "30m", "1h"}
 
-SYMBOL_RE = re.compile(r"^[A-Za-z0-9.^=\-]{1,24}$")
+SYMBOL_RE = re.compile(r"^[A-Za-z0-9.^=_\-]{1,24}$")
 
 # UI interval -> yfinance interval + the ranges that interval supports.
 INTERVALS = {
@@ -300,6 +302,10 @@ STATIC_INSTRUMENTS = [
     ("TSLA", "Tesla, Inc.", "NASDAQ", "Equity"),
 ]
 
+# Deriv's synthetic indices (Boom, Crash, Step, Jump, Range Break, Bull/Bear and
+# the Volatility family) come from the Deriv WebSocket feed in deriv_feed.py.
+STATIC_INSTRUMENTS.extend(deriv_feed.META)
+
 # Search terms traders type that are not the Yahoo symbol itself.
 SEARCH_ALIASES = {
     "btcusd": "BTC-USD",
@@ -316,6 +322,9 @@ POPULAR_SYMBOLS = [
     "GBPUSD",
     "USDJPY",
     "BTC-USD",
+    "BOOM500",
+    "CRASH500",
+    "VOL75",
     "SPX",
     "AAPL",
     "NVDA",
@@ -1614,6 +1623,11 @@ def search_symbols(query: str):
         if needle in symbol.lower() or needle in name.lower():
             add(symbol, name, exchange, kind)
 
+    synthetic_query = any(word in needle for word in ("synthetic", "deriv", "indices"))
+    for symbol, name, exchange, kind in deriv_feed.META:
+        if synthetic_query or needle in symbol.lower() or needle in name.lower():
+            add(symbol, name, exchange, kind)
+
     for alias, target in SEARCH_ALIASES.items():
         if needle in alias or alias in needle:
             meta = resolve_meta(target)
@@ -1706,6 +1720,14 @@ def api_history():
     if rng not in INTERVALS[interval]["ranges"]:
         return jsonify({"error": f"Range {rng} is not available for {interval} bars."}), 400
 
+    if deriv_feed.is_deriv(symbol):
+        try:
+            return jsonify(deriv_feed.candles(symbol, interval, rng))
+        except LookupError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except Exception as exc:
+            return jsonify({"error": f"Could not load data: {exc}"}), 502
+
     # Intraday spot charts are built from the spot feed alone, so there is no
     # Yahoo history to shift and no seam between the candles and the live tick.
     live_candles = fetch_biquote_history(symbol, interval, rng)
@@ -1739,6 +1761,21 @@ def api_live():
         return jsonify({"error": "Invalid or missing symbol."}), 400
     if interval not in INTERVALS:
         return jsonify({"error": f"Unsupported interval: {interval}"}), 400
+    if deriv_feed.is_deriv(symbol):
+        tick = deriv_feed.tape.snapshot(symbol)
+        if not tick:
+            return jsonify({"error": "Deriv feed unavailable for this symbol."}), 503
+        return jsonify(
+            {
+                **tick,
+                "resolvedSymbol": symbol,
+                "interval": interval,
+                "liveInterval": interval,
+                "bars": [],
+                "marketTime": tick.get("timestamp"),
+                "spot": _spot_meta(tick),
+            }
+        )
     spot = spot_tape.snapshot(symbol)
     # Intraday Biquote bars are authoritative for the MT5 spot symbols, so that
     # path does not wait on Yahoo at all. 24/7 gold has no Biquote bars, so it
@@ -1757,17 +1794,33 @@ def api_live():
 def api_stream():
     """Server-sent spot ticks for the active chart."""
     symbol = (request.args.get("symbol") or "").strip().upper()
+    synthetic = deriv_feed.is_deriv(symbol)
 
     def generate():
-        if not is_spot_symbol(symbol):
+        if synthetic:
+            if not deriv_feed.tape.subscribe(symbol):
+                yield "event: unsupported\ndata: {}\n\n"
+                return
+        elif not is_spot_symbol(symbol):
             yield "event: unsupported\ndata: {}\n\n"
             return
-        spot_tape.subscribe(symbol)
+        else:
+            spot_tape.subscribe(symbol)
         last_key = None
         last_beat = 0.0
+        refreshed = 0.0
         started = time.time()
         while time.time() - started < 3600:
-            tick = spot_tape.snapshot(symbol)
+            if synthetic:
+                # Re-subscribing refreshes the idle timer: without this the
+                # tape would drop a chart that has been open for 3 minutes.
+                now = time.time()
+                if now - refreshed > 10:
+                    deriv_feed.tape.subscribe(symbol)
+                    refreshed = now
+                tick = deriv_feed.tape.peek(symbol)
+            else:
+                tick = spot_tape.snapshot(symbol)
             if tick:
                 key = (tick["price"], tick["bid"], tick["ask"], tick["timestamp"])
                 if key != last_key:
@@ -1805,10 +1858,24 @@ def api_quotes():
     if cached is not None:
         return jsonify({"results": cached})
 
-    canonical_of = {symbol: canonical_symbol(symbol) for symbol in requested}
-    canonicals = list(dict.fromkeys(canonical_of[symbol] for symbol in requested))
-    spot_quotes = fetch_spot_ticks(requested)
-    quotes: dict[str, dict] = fetch_spark_quotes(canonicals)
+    synthetic = [symbol for symbol in requested if deriv_feed.is_deriv(symbol)]
+    others = [symbol for symbol in requested if not deriv_feed.is_deriv(symbol)]
+    # One shared subscription for the whole synthetic watchlist, collected on a
+    # side thread while Yahoo's quotes are in flight: a per-symbol fallback
+    # would open a WebSocket for every cold symbol and take seconds each.
+    synthetic_ticks: dict[str, dict] = {}
+    synthetic_wait = None
+    if synthetic:
+        synthetic_wait = threading.Thread(
+            target=lambda: synthetic_ticks.update(deriv_feed.tape.quotes(synthetic, timeout=6.0)),
+            name="deriv-quotes",
+            daemon=True,
+        )
+        synthetic_wait.start()
+    canonical_of = {symbol: canonical_symbol(symbol) for symbol in others}
+    canonicals = list(dict.fromkeys(canonical_of[symbol] for symbol in others))
+    spot_quotes = fetch_spot_ticks(others) if others else {}
+    quotes: dict[str, dict] = fetch_spark_quotes(canonicals) if canonicals else {}
     missing = [canonical for canonical in canonicals if canonical not in quotes]
 
     def record(canonical, closes, volumes):
@@ -1874,8 +1941,34 @@ def api_quotes():
         except Exception:
             continue
 
+    if synthetic_wait is not None:
+        synthetic_wait.join(6.0)
+
     results = []
     for symbol in requested:
+        if symbol in synthetic:
+            tick = synthetic_ticks.get(symbol)
+            if not tick:
+                continue
+            results.append(
+                {
+                    "symbol": symbol,
+                    "price": tick["price"],
+                    "previousClose": tick.get("previousClose"),
+                    "change": tick.get("change"),
+                    "changePct": tick.get("changePct"),
+                    "volume": 0,
+                    "time": tick.get("timestamp"),
+                    "live": not tick.get("stale"),
+                    "feed": tick.get("feed"),
+                    "marketState": tick.get("marketState"),
+                    "name": deriv_feed.NAMES.get(symbol),
+                    "exchange": "DERIV",
+                    "type": "Synthetic",
+                    "spot": _spot_meta(tick),
+                }
+            )
+            continue
         base = quotes.get(canonical_of[symbol]) or {}
         spot = spot_quotes.get(symbol)
         if spot:
@@ -1916,6 +2009,25 @@ def api_overview():
     symbol = (request.args.get("symbol") or "").strip().upper()
     if not SYMBOL_RE.match(symbol):
         return jsonify({"error": "Invalid or missing symbol."}), 400
+    if deriv_feed.is_deriv(symbol):
+        try:
+            payload = deriv_feed.overview(symbol)
+        except LookupError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except Exception as exc:
+            return jsonify({"error": f"Could not load overview: {exc}"}), 502
+        tick = deriv_feed.tape.peek(symbol)
+        if tick and tick.get("price"):
+            previous = tick.get("previousClose")
+            payload = {
+                **payload,
+                "last": tick["price"],
+                "previousClose": previous,
+                "change": tick.get("change"),
+                "changePct": tick.get("changePct"),
+                "feed": tick["feed"],
+            }
+        return jsonify(payload)
     try:
         payload = fetch_overview(symbol)
     except LookupError as exc:

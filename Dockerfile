@@ -27,7 +27,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py run.sh README.md workspace.json ./
+COPY app.py deriv_feed.py run.sh README.md workspace.json ./
 COPY static ./static
 COPY --from=server /src/server/target/release/pyview-server /usr/local/bin/pyview-server
 COPY docker/entrypoint.sh /usr/local/bin/pyview-entrypoint

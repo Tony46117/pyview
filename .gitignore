@@ -8,3 +8,7 @@ data/pyview.db
 data/pyview.db-wal
 data/pyview.db-shm
 history.json
+.ngrok-domain
+public/
+dist/
+.wrangler/

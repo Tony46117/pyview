@@ -7,7 +7,7 @@ const $ = (id) => document.getElementById(id);
 
 const SNAPSHOT_KEY = 'pyview.snapshot.v1';
 const CHART_TYPES = new Set(['candles', 'hollow', 'bars', 'line', 'area', 'heikin']);
-const TABS = new Set(['summary', 'indicators', 'watchlist', 'alerts', 'settings']);
+const TABS = new Set(['summary', 'indicators', 'objects', 'watchlist', 'alerts', 'settings']);
 const DEFAULT_SYMBOL = 'XAUUSD';
 const DEFAULT_NAME = 'Gold / U.S. Dollar';
 const CHART_TYPE_LABELS = {
@@ -82,6 +82,8 @@ const state = {
   watchlist: [...DEFAULT_WATCHLIST],
   quotes: new Map(),
   drawings: {},
+  views: {},
+  viewRestoredKey: null,
   alerts: [],
   overview: null,
   lastSummary: null,
@@ -353,6 +355,7 @@ function applySnapshot(snapshot) {
         ...item,
         hidden: Boolean(item.hidden),
         inputs: item.inputs && typeof item.inputs === 'object' ? item.inputs : {},
+        styles: item.styles && typeof item.styles === 'object' ? item.styles : {},
       }));
   }
   // Built-in scripts ship with the app. Refresh their stored code so an
@@ -396,6 +399,26 @@ function applySnapshot(snapshot) {
   if (snapshot.drawings && typeof snapshot.drawings === 'object' && !Array.isArray(snapshot.drawings)) {
     state.drawings = snapshot.drawings;
   }
+  // Saved zoom, scroll and price scale per symbol/interval, so a refresh opens
+  // the chart exactly where it was left.
+  if (snapshot.views && typeof snapshot.views === 'object' && !Array.isArray(snapshot.views)) {
+    state.views = {};
+    for (const [key, view] of Object.entries(snapshot.views)) {
+      if (!view || typeof view !== 'object') continue;
+      const offset = Number(view.offset);
+      const count = Number(view.count);
+      if (!Number.isFinite(offset) || !Number.isFinite(count) || count < 1) continue;
+      const scale = view.manualScale;
+      state.views[key] = {
+        offset,
+        count,
+        manualScale:
+          scale && Number.isFinite(Number(scale.min)) && Number.isFinite(Number(scale.max))
+            ? { min: Number(scale.min), max: Number(scale.max) }
+            : null,
+      };
+    }
+  }
   return true;
 }
 
@@ -414,6 +437,7 @@ function collectSnapshot() {
     alerts: state.alerts,
     customs: state.customs,
     drawings: state.drawings,
+    views: state.views,
   };
 }
 
@@ -438,6 +462,23 @@ function persistState() {
 
 const saveWorkspace = persistState;
 const saveCustoms = persistState;
+
+// Chart view changes fire on every repaint; keep the saved copy in memory right
+// away and only write storage once the gesture settles.
+let viewPersistTimer = null;
+let lastViewSerialized = '';
+let suppressViewCapture = false;
+
+function captureChartView() {
+  if (suppressViewCapture || !chart.count) return;
+  const view = chart.getViewState();
+  const serialized = JSON.stringify(view);
+  if (serialized === lastViewSerialized) return;
+  lastViewSerialized = serialized;
+  state.views[drawingKey()] = view;
+  clearTimeout(viewPersistTimer);
+  viewPersistTimer = setTimeout(() => persistState(), 700);
+}
 const saveDrawings = persistState;
 const saveWatchlist = persistState;
 
@@ -478,6 +519,8 @@ function applyHistory(data, { preserveView = false, fromCache = false } = {}) {
   state.livePrevClose = null;
   state.spot = null;
   state.liveBarTime = data.candles.length ? data.candles[data.candles.length - 1][0] : null;
+  const key = drawingKey();
+  suppressViewCapture = true;
   chart.setData(
     data.candles,
     {
@@ -489,7 +532,15 @@ function applyHistory(data, { preserveView = false, fromCache = false } = {}) {
     },
     { preserveView },
   );
-  chart.setDrawings(state.drawings[drawingKey()] || []);
+  chart.setDrawings(state.drawings[key] || []);
+  // Restore this chart's saved zoom and price scale the first time it is shown
+  // after a load; later live refreshes keep whatever the user is looking at.
+  if (state.views[key] && state.viewRestoredKey !== key) {
+    chart.setViewState(state.views[key]);
+    state.viewRestoredKey = key;
+  }
+  suppressViewCapture = false;
+  lastViewSerialized = JSON.stringify(chart.getViewState());
   recomputeIndicators();
   renderQuote();
   renderSummary();
@@ -1125,6 +1176,7 @@ function recomputeIndicators() {
   if (!state.candles.length) {
     chart.setIndicators([]);
     renderActiveList();
+    renderObjectList();
     return;
   }
   const data = candleColumns(state.candles);
@@ -1141,6 +1193,7 @@ function recomputeIndicators() {
       { meta: state.dataMeta || {}, precision: chart.precision },
     );
     result.id = definition.id;
+    applyIndicatorStyles(result, definition.styles);
     state.results.push(result);
     if (!result.ok) {
       state.errors.set(definition.id, result.error);
@@ -1150,6 +1203,7 @@ function recomputeIndicators() {
   }
   chart.setIndicators(visible);
   renderActiveList();
+  renderObjectList();
 }
 
 function addIndicator(definition) {
@@ -1226,12 +1280,12 @@ function renderIndicatorModal() {
   if (!definition) return;
   $('indicator-modal-title').textContent = definition.name;
   const schema = indicatorInputSchema(definition.id);
+  const result = state.results.find((item) => item.id === definition.id);
   if (!schema.length) {
     const note = document.createElement('p');
     note.className = 'panel-note';
     note.textContent = 'This indicator has no editable inputs.';
     body.appendChild(note);
-    return;
   }
   const grid = document.createElement('div');
   grid.className = 'indicator-modal-grid';
@@ -1268,11 +1322,141 @@ function renderIndicatorModal() {
     }
     grid.appendChild(row);
   }
-  body.appendChild(grid);
+  if (schema.length) body.appendChild(grid);
+  renderIndicatorStyleRows(body, definition, result);
   const hint = document.createElement('p');
   hint.className = 'panel-note';
   hint.textContent = 'Changes apply to the chart immediately and are saved with the workspace.';
   body.appendChild(hint);
+}
+
+function indicatorStyles(definition) {
+  return definition?.styles && typeof definition.styles === 'object' ? definition.styles : {};
+}
+
+/** Apply per-plot colour and width overrides to a computed indicator result. */
+function applyIndicatorStyles(result, styles) {
+  if (!result?.ok || !styles) return result;
+  for (const plot of result.plots || []) {
+    const style = styles[plot.title];
+    if (!style || typeof style !== 'object') continue;
+    if (plot.type === 'histogram') {
+      if (isHexColor(style.colorUp)) plot.colorUp = style.colorUp;
+      if (isHexColor(style.colorDown)) plot.colorDown = style.colorDown;
+    } else if (isHexColor(style.color)) {
+      plot.color = style.color;
+    }
+    const width = Number(style.width);
+    if (Number.isFinite(width)) plot.width = Math.min(Math.max(width, 0.5), 8);
+  }
+  // Studies that paint boxes, segments or level lines instead of plots (the
+  // LuxAlgo price-action family) get one colour and width for those outputs.
+  const global = styles['*'];
+  if (global && typeof global === 'object') {
+    const colour = isHexColor(global.color) ? global.color : null;
+    const rawWidth = Number(global.width);
+    const width = Number.isFinite(rawWidth) ? Math.min(Math.max(rawWidth, 0.5), 8) : null;
+    for (const box of result.boxes || []) {
+      if (colour) {
+        box.color = colour;
+        if (box.border) box.border = colour;
+      }
+      if (width != null) box.borderWidth = width;
+    }
+    for (const line of result.lines || []) {
+      if (colour) line.color = colour;
+      if (width != null) line.width = width;
+    }
+    for (const level of result.levels || []) {
+      if (colour) level.color = colour;
+    }
+  }
+  return result;
+}
+
+function setIndicatorPlotStyle(id, title, key, value) {
+  const definition = state.active.find((item) => item.id === id);
+  if (!definition) return;
+  const styles = { ...indicatorStyles(definition) };
+  const style = { ...(styles[title] || {}) };
+  if (key === 'width') {
+    const width = Number(value);
+    if (!Number.isFinite(width)) return;
+    style.width = Math.min(Math.max(width, 0.5), 8);
+  } else if (isHexColor(value)) {
+    style[key] = value;
+  } else {
+    return;
+  }
+  styles[title] = style;
+  definition.styles = styles;
+  saveWorkspace();
+  recomputeIndicators();
+  renderIndicatorModal();
+}
+
+// One colour and width row per plot, so every study line and histogram can be
+// restyled without editing its script.
+function renderIndicatorStyleRows(body, definition, result) {
+  if (!result?.ok) return;
+  const plots = Array.isArray(result.plots) ? result.plots : [];
+  const boxes = Array.isArray(result.boxes) ? result.boxes : [];
+  const lines = Array.isArray(result.lines) ? result.lines : [];
+  const levels = Array.isArray(result.levels) ? result.levels : [];
+  if (!plots.length && !boxes.length && !lines.length && !levels.length) return;
+  const heading = document.createElement('div');
+  heading.className = 'indicator-style-head';
+  heading.textContent = plots.length ? 'Plots' : 'Lines & boxes';
+  body.appendChild(heading);
+  const grid = document.createElement('div');
+  grid.className = 'indicator-modal-grid';
+  const styles = indicatorStyles(definition);
+  const addRow = (label, control) => {
+    const row = document.createElement('label');
+    row.className = 'indicator-modal-field';
+    const caption = document.createElement('span');
+    caption.textContent = label;
+    row.append(caption, control);
+    grid.appendChild(row);
+  };
+  const addColorRow = (title, label, key, value) => {
+    const input = document.createElement('input');
+    input.type = 'color';
+    input.value = isHexColor(value) ? value : '#4c9aff';
+    input.addEventListener('change', () =>
+      setIndicatorPlotStyle(definition.id, title, key, input.value),
+    );
+    addRow(label, input);
+  };
+  const addWidthRow = (title, label, value) => {
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.step = '0.1';
+    input.min = '0.5';
+    input.max = '8';
+    input.value = String(value);
+    input.addEventListener('change', () =>
+      setIndicatorPlotStyle(definition.id, title, 'width', input.value),
+    );
+    addRow(label, input);
+  };
+  for (const plot of plots) {
+    const style = styles[plot.title] || {};
+    if (plot.type === 'histogram') {
+      addColorRow(plot.title, `${plot.title} up`, 'colorUp', style.colorUp || plot.colorUp);
+      addColorRow(plot.title, `${plot.title} down`, 'colorDown', style.colorDown || plot.colorDown);
+      continue;
+    }
+    addColorRow(plot.title, plot.title, 'color', style.color || plot.color);
+    addWidthRow(plot.title, `${plot.title} width`, style.width ?? plot.width ?? 1.5);
+  }
+  if (!plots.length) {
+    const style = styles['*'] || {};
+    const base = boxes[0] || levels[0] || lines[0] || {};
+    addColorRow('*', 'Color', 'color', style.color || base.color);
+    addWidthRow('*', 'Line width', style.width ?? lines[0]?.width ?? boxes[0]?.borderWidth ?? 1);
+  }
+  body.appendChild(grid);
 }
 
 function openIndicatorSettings(id) {
@@ -1330,18 +1514,23 @@ function renderDrawingModal() {
   $('drawing-modal-title').textContent = drawingLabel(drawing);
   const isPosition = drawing.type === 'longpos' || drawing.type === 'shortpos';
   const levels = isPosition ? chart.positionLevels(drawing) : null;
-  const settings = isPosition ? chart.positionSettings(drawing) : null;
+  const positionSettings = isPosition ? chart.positionSettings(drawing) : null;
+  const stored = drawing.settings || {};
   const grid = document.createElement('div');
   grid.className = 'indicator-modal-grid';
   const commit = (patch) => {
     chart.updateDrawing(drawing.id, patch);
     renderDrawingModal();
   };
-  const addField = (label, value, step, onCommit) => {
+  const appendRow = (caption, control, className = 'indicator-modal-field') => {
     const row = document.createElement('label');
-    row.className = 'indicator-modal-field';
-    const caption = document.createElement('span');
-    caption.textContent = label;
+    row.className = className;
+    const label = document.createElement('span');
+    label.textContent = caption;
+    row.append(label, control);
+    grid.appendChild(row);
+  };
+  const addField = (label, value, step, onCommit) => {
     const input = document.createElement('input');
     input.type = 'number';
     input.step = step;
@@ -1350,10 +1539,45 @@ function renderDrawingModal() {
     input.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') onCommit(input.value);
     });
-    row.append(caption, input);
-    grid.appendChild(row);
+    appendRow(label, input);
   };
-  if (isPosition && levels && settings) {
+  const addText = (label, value, onCommit) => {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = value;
+    input.addEventListener('change', () => onCommit(input.value));
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') onCommit(input.value);
+    });
+    appendRow(label, input);
+  };
+  const addCheck = (label, checked, onCommit) => {
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = checked;
+    input.addEventListener('change', () => onCommit(input.checked));
+    appendRow(label, input, 'indicator-modal-field switch-row');
+  };
+  const addSelect = (label, value, options, onCommit) => {
+    const select = document.createElement('select');
+    for (const [id, text] of options) {
+      const option = document.createElement('option');
+      option.value = id;
+      option.textContent = text;
+      select.appendChild(option);
+    }
+    select.value = value;
+    select.addEventListener('change', () => onCommit(select.value));
+    appendRow(label, select);
+  };
+  const addColor = (label, value, onCommit) => {
+    const input = document.createElement('input');
+    input.type = 'color';
+    input.value = value;
+    input.addEventListener('change', () => onCommit(input.value));
+    appendRow(label, input, 'indicator-modal-field color-field');
+  };
+  if (isPosition && levels && positionSettings) {
     const digits = Number.isFinite(chart.precision) ? chart.precision : 5;
     for (const field of POSITION_LEVEL_FIELDS) {
       const value = levels[field.key];
@@ -1362,10 +1586,27 @@ function renderDrawingModal() {
       );
     }
     for (const field of POSITION_SETTING_FIELDS) {
-      addField(field.label, String(settings[field.key] ?? ''), String(1 / 10 ** field.digits), (value) =>
+      addField(field.label, String(positionSettings[field.key] ?? ''), String(1 / 10 ** field.digits), (value) =>
         commit({ settings: { [field.key]: Number(value) } }),
       );
     }
+    // Position colours and line properties are per-object, exactly like the
+    // line drawings, so a long or short trade can be restyled on its own.
+    addColor('Profit color', stored.profitColor || state.settings.upColor, (value) =>
+      commit({ settings: { profitColor: value } }),
+    );
+    addColor('Loss color', stored.lossColor || state.settings.downColor, (value) =>
+      commit({ settings: { lossColor: value } }),
+    );
+    addColor('Entry line color', stored.entryColor || '#dfe4ee', (value) =>
+      commit({ settings: { entryColor: value } }),
+    );
+    addField('Line width', String(stored.lineWidth ?? 1), '0.1', (value) =>
+      commit({ settings: { lineWidth: Math.max(0.5, Math.min(8, Number(value) || 1)) } }),
+    );
+    addCheck('Show labels', stored.showLabels !== false, (checked) =>
+      commit({ settings: { showLabels: checked } }),
+    );
     const metrics = chart.positionMetrics(drawing);
     if (metrics) {
       const note = document.createElement('p');
@@ -1377,29 +1618,43 @@ function renderDrawingModal() {
     }
   }
   if (drawing.type === 'frvp') {
-    const settings = { rows: 24, valueArea: 70, showLevels: true, ...(drawing.settings || {}) };
+    const settings = chart.frvpSettings(drawing);
     addField('Rows', String(settings.rows), '1', (next) =>
       commit({ settings: { rows: Math.max(4, Math.min(200, Number(next) || 24)) } }),
     );
     addField('Value area %', String(settings.valueArea), '1', (next) =>
       commit({ settings: { valueArea: Math.max(10, Math.min(95, Number(next) || 70)) } }),
     );
-    const row = document.createElement('label');
-    row.className = 'indicator-modal-field switch-row';
-    const caption = document.createElement('span');
-    caption.textContent = 'Show VAH / VAL / POC';
-    const input = document.createElement('input');
-    input.type = 'checkbox';
-    input.checked = settings.showLevels !== false;
-    input.addEventListener('change', () => commit({ settings: { showLevels: input.checked } }));
-    row.append(caption, input);
-    grid.appendChild(row);
+    addSelect('Placement', settings.placement === 'left' ? 'left' : 'right', [
+      ['right', 'Right'],
+      ['left', 'Left'],
+    ], (value) => commit({ settings: { placement: value } }));
+    addField('Width %', String(settings.width), '1', (next) =>
+      commit({ settings: { width: Math.max(5, Math.min(100, Number(next) || 100)) } }),
+    );
+    addCheck('Show POC', settings.showPoc !== false, (checked) =>
+      commit({ settings: { showPoc: checked } }),
+    );
+    addCheck('Show value area', settings.showValueArea !== false, (checked) =>
+      commit({ settings: { showValueArea: checked } }),
+    );
+    addCheck('Show level labels', settings.showLabels !== false, (checked) =>
+      commit({ settings: { showLabels: checked } }),
+    );
+    addCheck('Show traded volume', settings.showValues === true, (checked) =>
+      commit({ settings: { showValues: checked } }),
+    );
+    addColor('Profile color', settings.profileColor, (value) =>
+      commit({ settings: { profileColor: value } }),
+    );
+    addColor('POC color', settings.pocColor, (value) => commit({ settings: { pocColor: value } }));
+    addColor('Value area color', settings.vaColor, (value) => commit({ settings: { vaColor: value } }));
     body.appendChild(grid);
     const profile = chart.volumeProfile(drawing);
     if (profile) {
       const note = document.createElement('p');
       note.className = 'panel-note';
-      note.textContent = `POC ${profile.pocPrice.toFixed(chart.precision)} · VAH ${profile.vah.toFixed(chart.precision)} · VAL ${profile.val.toFixed(chart.precision)}`;
+      note.textContent = `POC ${profile.pocPrice.toFixed(chart.precision)} · VAH ${profile.vah.toFixed(chart.precision)} · VAL ${profile.val.toFixed(chart.precision)} · ${Math.round(profile.total).toLocaleString('en-US')} traded`;
       body.appendChild(note);
     }
     const frvpHint = document.createElement('p');
@@ -1408,12 +1663,54 @@ function renderDrawingModal() {
     body.appendChild(frvpHint);
     return;
   }
+  if (!isPosition) {
+    // Every drawing exposes the same line style controls, so lines, boxes and
+    // Fibonacci objects can all be restyled from the object dialog.
+    addColor('Color', stored.color || '#f0b90b', (value) => commit({ settings: { color: value } }));
+    addField('Line width', String(stored.lineWidth ?? 1.4), '0.1', (value) =>
+      commit({ settings: { lineWidth: Math.max(0.5, Math.min(8, Number(value) || 1.4)) } }),
+    );
+    addSelect('Line style', stored.lineStyle || 'solid', [
+      ['solid', 'Solid'],
+      ['dashed', 'Dashed'],
+      ['dotted', 'Dotted'],
+    ], (value) => commit({ settings: { lineStyle: value } }));
+    const digits = Number.isFinite(chart.precision) ? chart.precision : 5;
+    const start = drawing.p1 || {};
+    addField('Start price', Number.isFinite(start.price) ? start.price.toFixed(digits) : '', 'any', (next) =>
+      commit({ points: { p1: { price: Number(next) } } }),
+    );
+    addField('Start bar index', String(Math.round(Number(start.index) || 0)), '1', (next) =>
+      commit({ points: { p1: { index: Number(next) } } }),
+    );
+    if (drawing.p2) {
+      const end = drawing.p2;
+      addField('End price', Number.isFinite(end.price) ? end.price.toFixed(digits) : '', 'any', (next) =>
+        commit({ points: { p2: { price: Number(next) } } }),
+      );
+      addField('End bar index', String(Math.round(Number(end.index) || 0)), '1', (next) =>
+        commit({ points: { p2: { index: Number(next) } } }),
+      );
+    }
+  }
+  if (drawing.type === 'fib') {
+    addText('Levels (0–1, comma separated)', chart.fibLevels(drawing).join(', '), (value) => {
+      const values = String(value)
+        .split(/[,\s]+/)
+        .map(Number)
+        .filter((ratio) => Number.isFinite(ratio) && ratio >= 0 && ratio <= 1);
+      commit({ settings: { levels: values.length ? values : null } });
+    });
+    addCheck('Show level prices', stored.showLabels !== false, (checked) =>
+      commit({ settings: { showLabels: checked } }),
+    );
+  }
   body.appendChild(grid);
   const hint = document.createElement('p');
   hint.className = 'panel-note';
   hint.textContent = isPosition
-    ? 'Drag the levels on the chart, or type exact prices here.'
-    : 'Drag the handles on the chart to reshape this drawing.';
+    ? 'Drag the entry, target and stop lines on the chart, or type exact prices here.'
+    : 'Drag an endpoint handle to stretch the drawing, drag its body to move it, or type exact prices and bar indexes here.';
   body.appendChild(hint);
 }
 
@@ -1421,6 +1718,7 @@ function openDrawingSettings(id) {
   const drawing = chart.getDrawing(id);
   if (!drawing) return;
   drawingModalId = id;
+  $('drawing-modal-lock').checked = Boolean(drawing.locked);
   renderDrawingModal();
   $('drawing-modal').hidden = false;
 }
@@ -1558,6 +1856,128 @@ function renderActiveList() {
       item.appendChild(grid);
     }
 
+    list.appendChild(item);
+  }
+}
+
+/* ------------------------------------------------------------ object list */
+
+// A single place where every drawing and indicator on the chart can be
+// selected, edited, duplicated, locked or removed without finding it on the
+// canvas first.
+function renderObjectList() {
+  renderObjectIndicators();
+  renderObjectDrawings();
+}
+
+function objectIconButton(text, title, onClick) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'icon-btn tiny';
+  button.title = title;
+  button.textContent = text;
+  button.addEventListener('click', onClick);
+  return button;
+}
+
+function renderObjectIndicators() {
+  const list = $('objects-indicator-list');
+  if (!list) return;
+  list.innerHTML = '';
+  const count = $('objects-indicator-count');
+  if (count) count.textContent = String(state.active.length);
+  if (!state.active.length) {
+    const empty = document.createElement('li');
+    empty.className = 'empty';
+    empty.textContent = 'No indicators on the chart.';
+    list.appendChild(empty);
+    return;
+  }
+  for (const definition of state.active) {
+    const result = state.results.find((item) => item.id === definition.id);
+    const plots = result?.ok ? result.plots?.length || 0 : 0;
+    const item = document.createElement('li');
+    item.className = 'list-item object-row';
+
+    const main = document.createElement('div');
+    main.className = 'list-main';
+    const name = document.createElement('span');
+    name.className = 'list-name';
+    name.textContent = definition.name;
+    const meta = document.createElement('span');
+    meta.className = 'list-meta';
+    meta.textContent = `${definition.pane === 'separate' ? 'Separate pane' : 'Price overlay'}${
+      definition.hidden ? ' · hidden' : ''
+    }${plots ? ` · ${plots} plot${plots === 1 ? '' : 's'}` : ''}`;
+    main.append(name, meta);
+    main.addEventListener('click', () => openIndicatorSettings(definition.id));
+
+    const actions = document.createElement('div');
+    actions.className = 'list-actions';
+    actions.append(
+      objectIconButton(definition.hidden ? '○' : '◉', 'Show or hide indicator', () =>
+        toggleIndicator(definition.id),
+      ),
+      objectIconButton('⋯', 'Indicator settings', () => openIndicatorSettings(definition.id)),
+      objectIconButton('×', 'Remove indicator', () => removeIndicator(definition.id)),
+    );
+
+    item.append(main, actions);
+    list.appendChild(item);
+  }
+}
+
+function renderObjectDrawings() {
+  const list = $('objects-drawing-list');
+  if (!list) return;
+  list.innerHTML = '';
+  const drawings = chart.getDrawings();
+  const count = $('objects-drawing-count');
+  if (count) count.textContent = String(drawings.length);
+  if (!drawings.length) {
+    const empty = document.createElement('li');
+    empty.className = 'empty';
+    empty.textContent = 'No drawings on this chart.';
+    list.appendChild(empty);
+    return;
+  }
+  for (const drawing of drawings) {
+    const item = document.createElement('li');
+    item.className = `list-item object-row${drawing.locked ? ' locked' : ''}`;
+
+    const main = document.createElement('div');
+    main.className = 'list-main';
+    const name = document.createElement('span');
+    name.className = 'list-name';
+    name.textContent = drawingLabel(drawing);
+    const meta = document.createElement('span');
+    meta.className = 'list-meta';
+    meta.textContent = drawing.locked ? 'Locked · open to edit properties' : 'Tap to edit';
+    main.append(name, meta);
+    main.addEventListener('click', () => {
+      chart.selectDrawing(drawing.id);
+      openDrawingSettings(drawing.id);
+    });
+
+    const actions = document.createElement('div');
+    actions.className = 'list-actions';
+    actions.append(
+      objectIconButton(drawing.locked ? '🔒' : '🔓', drawing.locked ? 'Unlock drawing' : 'Lock drawing', () => {
+        chart.setDrawingLocked(drawing.id, !drawing.locked);
+        renderObjectList();
+      }),
+      objectIconButton('⧉', 'Duplicate drawing', () => {
+        const next = chart.duplicateDrawing(drawing.id);
+        if (next) openDrawingSettings(next);
+        renderObjectList();
+      }),
+      objectIconButton('×', 'Remove drawing', () => {
+        chart.removeDrawing(drawing.id);
+        renderObjectList();
+      }),
+    );
+
+    item.append(main, actions);
     list.appendChild(item);
   }
 }
@@ -2028,6 +2448,7 @@ function selectTab(tab) {
   }
   if (tab === 'summary') renderSummary();
   if (tab === 'alerts') renderAlerts();
+  if (tab === 'objects') renderObjectList();
   saveWorkspace();
 }
 
@@ -2685,10 +3106,24 @@ function setupPanel() {
 
   $('close-drawing-modal').addEventListener('click', closeDrawingSettings);
   $('drawing-modal-done').addEventListener('click', closeDrawingSettings);
+  $('drawing-modal-duplicate').addEventListener('click', () => {
+    if (!drawingModalId) return;
+    const id = chart.duplicateDrawing(drawingModalId);
+    renderObjectList();
+    if (id) openDrawingSettings(id);
+  });
+  $('drawing-modal-lock').addEventListener('change', (event) => {
+    if (!drawingModalId) return;
+    chart.setDrawingLocked(drawingModalId, event.target.checked);
+    renderObjectList();
+  });
   $('drawing-modal-remove').addEventListener('click', () => {
     const id = drawingModalId;
     closeDrawingSettings();
-    if (id) chart.removeDrawing(id);
+    if (id) {
+      chart.removeDrawing(id);
+      renderObjectList();
+    }
   });
   $('drawing-modal').addEventListener('mousedown', (event) => {
     if (event.target === $('drawing-modal')) closeDrawingSettings();
@@ -2889,11 +3324,24 @@ function setupChartCallbacks() {
     }
     state.drawings[key] = drawings;
     saveDrawings();
+    renderObjectList();
     updateHistoryButtons();
   };
   chart.onToolChange = (tool) => setActiveToolButton(tool);
+  chart.onViewChange = () => captureChartView();
   chart.onLegendClick = (id) => openIndicatorSettings(id);
   chart.onDrawingClick = (id) => openDrawingSettings(id);
+
+  // A refresh or a backgrounded tab can land inside the view-save debounce, so
+  // flush the visible chart view before the page goes away.
+  const flushChartView = () => {
+    if (chart.count) state.views[drawingKey()] = chart.getViewState();
+    persistState();
+  };
+  window.addEventListener('beforeunload', flushChartView);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) flushChartView();
+  });
 }
 
 async function boot() {
@@ -2959,6 +3407,7 @@ async function boot() {
   renderRanges();
   renderLibrary();
   renderActiveList();
+  renderObjectList();
   renderWatchlist();
   renderAlerts();
   renderSummary();

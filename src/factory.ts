@@ -251,18 +251,9 @@ export function initFactory() {
 
   function renderTicker() {
     ticker.innerHTML = '';
-    const source = events.length
-      ? events.slice(0, 18)
-      : [
-          {
-            currency: 'FACTORY',
-            title: 'Waiting for the ForexFactory calendar feed',
-            timestamp: Date.now(),
-            impact: 'Low',
-            forecast: '—',
-            previous: '—',
-          } as FactoryEvent,
-        ];
+    // Nothing is shown until the calendar feed answers: no loading placeholder.
+    if (!events.length) return;
+    const source = events.slice(0, 18);
     const frag = document.createDocumentFragment();
     for (let pass = 0; pass < 2; pass++) {
       for (const event of source) {
@@ -420,11 +411,6 @@ export function initFactory() {
         ctx.fillStyle = 'rgba(210, 220, 238, 0.8)';
         ctx.fillText(currency, point.x + 8, point.y);
       }
-    } else {
-      ctx.fillStyle = 'rgba(140, 153, 176, 0.7)';
-      ctx.font = '12px ui-sans-serif, system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('Loading Natural Earth dots…', cx, cy);
     }
 
     frame = requestAnimationFrame(draw);

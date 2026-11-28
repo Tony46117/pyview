@@ -2591,10 +2591,6 @@ body {
   #charttype-label {
     display: none;
   }
-
-  .panel {
-    width: 320px;
-  }
 }
 
 @media (max-width: 900px) {
@@ -2878,9 +2874,49 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-.indicator-modal-field input:focus {
+.indicator-modal-field select {
+  width: 100%;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #10141d;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.indicator-modal-field input[type='color'] {
+  width: 100%;
+  height: 28px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #10141d;
+}
+
+.indicator-modal-field input:focus,
+.indicator-modal-field select:focus {
   outline: none;
   border-color: var(--accent);
+}
+
+.indicator-style-head {
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text);
+}
+
+.object-row.locked .list-name {
+  color: var(--muted);
+}
+
+.object-row .list-actions {
+  flex: 0 0 auto;
 }
 
 .indicator-modal-actions {

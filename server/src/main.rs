@@ -10,9 +10,11 @@ use std::path::PathBuf;
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::{HeaderMap, HeaderName, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get},
+    serve::ListenerExt,
     Router,
 };
 use tower_http::{
@@ -120,6 +122,29 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
     out
 }
 
+// The browser can keep the big bundle and stylesheet for five minutes, so a
+// reload over the ngrok tunnel only revalidates the small app shell. API
+// responses keep the no-store header set by the Python service.
+async fn response_headers(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if path.starts_with("/static/") {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=300"),
+        );
+    } else if !path.starts_with("/api/") {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
+    response
+}
+
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let data = state
         .client
@@ -187,12 +212,18 @@ async fn main() {
         .nest_service("/static", ServeDir::new(&static_root))
         .fallback_service(ServeFile::new(index))
         .layer(CompressionLayer::new())
+        .layer(middleware::from_fn(response_headers))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", public_port))
         .await
         .unwrap_or_else(|error| panic!("port {public_port}: {error}"));
+    // Small JSON and SSE frames should leave immediately instead of waiting
+    // for Nagle's algorithm to coalesce them.
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     tracing::info!("PyView edge on http://0.0.0.0:{public_port} -> {data_url}");
     axum::serve(listener, app).await.expect("server");
 }

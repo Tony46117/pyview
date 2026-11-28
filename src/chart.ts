@@ -46,6 +46,27 @@ const POSITION_DEFAULTS = {
 // is dragged. TradingView's tool behaves the same way.
 const POSITION_BARS = 24;
 
+// Every drawing carries its own look. The object settings dialog stores the
+// overrides under `settings`, so any line, box or Fibonacci object can be
+// restyled, not just positions.
+const DRAWING_STYLE_DEFAULTS = { color: '#f0b90b', lineWidth: 1.4, lineStyle: 'solid' };
+const DRAWING_DASHES = {
+  solid: [],
+  dashed: [6, 4],
+  dotted: [2, 3],
+};
+
+function drawingStyle(drawing) {
+  const settings = (drawing && drawing.settings) || {};
+  const lineStyle = DRAWING_DASHES[settings.lineStyle] ? settings.lineStyle : DRAWING_STYLE_DEFAULTS.lineStyle;
+  const color =
+    typeof settings.color === 'string' && /^#[0-9a-f]{6}$/i.test(settings.color)
+      ? settings.color
+      : DRAWING_STYLE_DEFAULTS.color;
+  const width = Math.min(Math.max(Number(settings.lineWidth) || DRAWING_STYLE_DEFAULTS.lineWidth, 0.5), 8);
+  return { color, width, lineStyle, dash: DRAWING_DASHES[lineStyle] };
+}
+
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 
 // Colour and number formatting happen inside the per-frame draw loops, so the
@@ -198,6 +219,7 @@ export class Chart {
 
     this.onRenderStats = null;
     this.onDrawingsChange = null;
+    this.onViewChange = null;
     this.onToolChange = null;
     this.onDrawingClick = null;
 
@@ -396,6 +418,8 @@ export class Chart {
 
   deleteSelected() {
     if (!this.selectedId) return;
+    const selected = this.getDrawing(this.selectedId);
+    if (selected?.locked) return;
     this.drawings = this.drawings.filter((item) => item.id !== this.selectedId);
     this.selectedId = null;
     this.emitDrawings();
@@ -409,6 +433,64 @@ export class Chart {
     if (this.selectedId === id) this.selectedId = null;
     this.emitDrawings();
     this.invalidate();
+  }
+
+  /** Select a drawing from the object list and flash it on the chart. */
+  selectDrawing(id) {
+    const drawing = this.getDrawing(id);
+    this.selectedId = drawing ? drawing.id : null;
+    this.invalidate();
+    return Boolean(drawing);
+  }
+
+  /** Copy an object plus its settings and place it a few bars to the right. */
+  duplicateDrawing(id) {
+    const source = this.getDrawing(id);
+    if (!source) return null;
+    const copy = JSON.parse(JSON.stringify(source));
+    copy.id = `drawing-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    copy.locked = false;
+    copy.p1 = { ...copy.p1, index: copy.p1.index + 4 };
+    if (copy.p2) copy.p2 = { ...copy.p2, index: copy.p2.index + 4 };
+    this.drawings.push(copy);
+    this.selectedId = copy.id;
+    this.emitDrawings();
+    this.invalidate();
+    return copy.id;
+  }
+
+  setDrawingLocked(id, locked) {
+    const drawing = this.getDrawing(id);
+    if (!drawing) return;
+    drawing.locked = Boolean(locked);
+    this.emitDrawings();
+    this.invalidate();
+  }
+
+  /** Current zoom, scroll and price scale, for restoring a saved chart view. */
+  getViewState() {
+    return {
+      offset: this.view.offset,
+      count: this.view.count,
+      manualScale: this.manualScale ? { ...this.manualScale } : null,
+    };
+  }
+
+  setViewState(view) {
+    if (!view || !this.count) return false;
+    const count = clamp(
+      Number(view.count) || this.view.count,
+      MIN_BARS,
+      Math.max(MIN_BARS, this.count),
+    );
+    this.view = { offset: this.clampOffset(Number(view.offset) || 0, count), count };
+    const scale = view.manualScale;
+    this.manualScale =
+      scale && Number.isFinite(scale.min) && Number.isFinite(scale.max) && scale.max > scale.min
+        ? { min: scale.min, max: scale.max }
+        : null;
+    this.invalidate();
+    return true;
   }
 
   clearDrawings() {
@@ -733,6 +815,8 @@ export class Chart {
   invalidate() {
     this.needsBase = true;
     this.needsOverlay = true;
+    // Lets the app remember zoom, scroll and price scale across refreshes.
+    this.onViewChange?.();
     this.schedule();
   }
 
@@ -1488,11 +1572,13 @@ export class Chart {
       if (drawing.type !== 'longpos' && drawing.type !== 'shortpos') continue;
       const levels = this.positionLevels(drawing);
       if (!levels) continue;
+      const settings = drawing.settings || {};
+      if (settings.showLabels === false) continue;
       const placed = [];
       for (const [value, colour, key] of [
-        [levels.entry, this.ui.strong, 'entry'],
-        [levels.target, this.options.upColor, 'target'],
-        [levels.stop, this.options.downColor, 'stop'],
+        [levels.entry, settings.entryColor || this.ui.strong, 'entry'],
+        [levels.target, settings.profitColor || this.options.upColor, 'target'],
+        [levels.stop, settings.lossColor || this.options.downColor, 'stop'],
       ]) {
         const y = geom.toY(value);
         if (!Number.isFinite(y) || y < layout.candleRect.y || y > layout.candleRect.y + layout.candleRect.h) {
@@ -1508,34 +1594,48 @@ export class Chart {
 
   drawDrawing(ctx, drawing, geom, selected) {
     const { xOf, toY } = geom;
-    const colour = selected ? '#ffffff' : COLORS.drawing;
+    const style = drawingStyle(drawing);
+    // Selection keeps the object's own colour and shows grips, so a line never
+    // turns invisible against a light chart background when it is tapped.
+    const colour = style.color;
+    const handleColour = this.ui.strong;
     const x1 = xOf(drawing.p1.index);
     const y1 = toY(drawing.p1.price);
     const p2 = drawing.p2 || drawing.p1;
     const x2 = xOf(p2.index);
     const y2 = toY(p2.price);
-    ctx.lineWidth = selected ? 2 : 1.4;
+    ctx.lineWidth = selected ? style.width + 0.6 : style.width;
     ctx.strokeStyle = colour;
-    ctx.fillStyle = 'rgba(240, 185, 11, 0.08)';
+    ctx.fillStyle = withAlpha(style.color, 0.08);
 
     if (drawing.type === 'hline') {
-      ctx.setLineDash([6, 4]);
+      // Straight lines are continuous by default, like TradingView's horizontal
+      // line; the object dialog can still switch the style to dashed or dotted.
+      ctx.setLineDash(style.dash);
       ctx.beginPath();
       ctx.moveTo(geom.layout.plotLeft, y1);
       ctx.lineTo(geom.layout.plotRight, y1);
       ctx.stroke();
       ctx.setLineDash([]);
       this.axisTag(ctx, geom, y1, this.priceLabel(drawing.p1.price), colour);
+      if (selected) {
+        ctx.fillStyle = handleColour;
+        ctx.beginPath();
+        ctx.arc(geom.layout.plotRight - 7, y1, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
       return;
     }
 
     if (drawing.type === 'trendline' || drawing.type === 'measure') {
+      ctx.setLineDash(style.dash);
       ctx.beginPath();
       ctx.moveTo(x1, y1);
       ctx.lineTo(x2, y2);
       ctx.stroke();
+      ctx.setLineDash([]);
       if (selected) {
-        ctx.fillStyle = colour;
+        ctx.fillStyle = handleColour;
         for (const [x, y] of [[x1, y1], [x2, y2]]) {
           ctx.beginPath();
           ctx.arc(x, y, 3.5, 0, Math.PI * 2);
@@ -1576,7 +1676,7 @@ export class Chart {
     if (drawing.type === 'longpos' || drawing.type === 'shortpos') {
       const metrics = this.positionMetrics(drawing);
       if (!metrics) return;
-      const { levels, long, qty, rr, pnl, pnlAt, settings } = metrics;
+      const { levels, long, settings } = metrics;
       const entryY = toY(levels.entry);
       const stopY = toY(levels.stop);
       const targetY = toY(levels.target);
@@ -1589,16 +1689,34 @@ export class Chart {
       const rewardBottom = Math.max(entryY, targetY);
       const riskTop = Math.min(entryY, stopY);
       const riskBottom = Math.max(entryY, stopY);
-      const up = this.options.upColor;
-      const down = this.options.downColor;
+      // Position colours are per-object settings, falling back to the chart's
+      // up/down palette, so long and short trades can be restyled like any
+      // other indicator.
+      const up = typeof settings.profitColor === 'string' ? settings.profitColor : this.options.upColor;
+      const down = typeof settings.lossColor === 'string' ? settings.lossColor : this.options.downColor;
+      const entryColour = typeof settings.entryColor === 'string' ? settings.entryColor : this.ui.strong;
+      const showLabels = settings.showLabels !== false;
+      // The zone the trade is moving into darkens with progress, and the slice
+      // price has already travelled is darker still, so the fill shows where
+      // the trade sits between entry and its target or stop at a glance.
+      const mark = Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry;
+      const markY = clamp(toY(mark), Math.min(rewardTop, riskTop), Math.max(rewardBottom, riskBottom));
+      const rewardSpan = Math.abs(levels.target - levels.entry) || 1;
+      const riskSpan = Math.abs(levels.stop - levels.entry) || 1;
+      const move = (mark - levels.entry) * (long ? 1 : -1);
+      const rewardProgress = clamp(move / rewardSpan, 0, 1);
+      const riskProgress = clamp(-move / riskSpan, 0, 1);
 
       ctx.save();
-      ctx.fillStyle = withAlpha(up, 0.16);
+      ctx.fillStyle = withAlpha(up, 0.12 + 0.14 * rewardProgress);
       ctx.fillRect(left, rewardTop, right - left, Math.max(1, rewardBottom - rewardTop));
-      ctx.fillStyle = withAlpha(down, 0.16);
+      ctx.fillStyle = withAlpha(down, 0.12 + 0.14 * riskProgress);
       ctx.fillRect(left, riskTop, right - left, Math.max(1, riskBottom - riskTop));
-      ctx.setLineDash([5, 4]);
-      ctx.lineWidth = 1;
+      if (Math.abs(markY - entryY) >= 1) {
+        ctx.fillStyle = withAlpha(move >= 0 ? up : down, 0.16 + 0.22 * Math.max(rewardProgress, riskProgress));
+        ctx.fillRect(left, Math.min(entryY, markY), right - left, Math.abs(markY - entryY));
+      }
+      ctx.lineWidth = clamp(Number(settings.lineWidth) || 1, 0.5, 8);
       const flat = (y, colour) => {
         ctx.strokeStyle = colour;
         ctx.beginPath();
@@ -1606,64 +1724,34 @@ export class Chart {
         ctx.lineTo(right, Math.round(y) + 0.5);
         ctx.stroke();
       };
+      // Solid target/stop/entry lines, as on TradingView's position tool.
       flat(targetY, up);
       flat(stopY, down);
-      ctx.setLineDash([]);
-      flat(entryY, this.ui.strong);
+      flat(entryY, entryColour);
 
-      ctx.font = '10px ui-sans-serif, system-ui, -apple-system, sans-serif';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      const percentOf = (value) => `${(((value - levels.entry) / levels.entry) * 100).toFixed(2)}%`;
-      const money = (value) => numberFormat(2).format(Math.abs(value));
-      const available = geom.layout.plotRight - geom.layout.plotLeft - 12;
-      for (const [name, value, colour] of [
-        ['Target', levels.target, up],
-        ['Stop', levels.stop, down],
-      ]) {
-        const y = toY(value);
-        const gain = pnlAt(value);
-        const full = `${name} ${this.priceLabel(value)} (${percentOf(value)}) ${gain >= 0 ? '+' : '-'}${money(gain)}`;
-        // Drop the money, then the percentage, before the label can run off a
-        // narrow phone chart and get clipped at the left edge.
-        let text = full;
-        if (ctx.measureText(text).width > available) text = `${name} ${this.priceLabel(value)} (${percentOf(value)})`;
-        if (ctx.measureText(text).width > available) text = `${name} ${this.priceLabel(value)}`;
-        const width = Math.min(available + 4, ctx.measureText(text).width + 10);
-        const tagX = Math.max(geom.layout.plotLeft + 2, right - width);
-        ctx.fillStyle = 'rgba(19, 23, 34, 0.9)';
-        ctx.fillRect(tagX, y - 8, width, 16);
-        ctx.fillStyle = colour;
-        ctx.fillText(text, tagX + 5, y);
-      }
-
-      const qtyDigits = clamp(Math.round(Number(settings.qtyPrecision) || 0), 0, 6);
-      const qtyText = numberFormat(qtyDigits).format(qty);
-      const caption = `${long ? 'Long' : 'Short'} · Qty ${qtyText} · 1:${rr.toFixed(2)}`;
-      const live = pnl >= 0 ? up : down;
-      const liveText = `${pnl >= 0 ? '+' : '-'}${money(pnl)} (${percentOf(Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry)})`;
-      ctx.textAlign = 'left';
-      // The caption sits inside the box under the target line, so it never
-      // lands on top of the target/stop labels, and it stays inside the plot
-      // even when the entry bar is off screen on a phone.
       const boxTop = Math.min(rewardTop, riskTop);
       const boxBottom = Math.max(rewardBottom, riskBottom);
-      const captionY = boxTop + 18;
-      const plotWidth = geom.layout.plotRight - geom.layout.plotLeft - 6;
-      for (const [text, colour, dy] of [
-        [caption, this.ui.strong, 0],
-        [liveText, live, 15],
-      ]) {
-        let shown = text;
-        if (ctx.measureText(shown).width > plotWidth) {
-          shown = shown.split(' · ')[0];
-        }
-        const width = Math.min(plotWidth, ctx.measureText(shown).width + 12);
-        const tagX = clamp(left, geom.layout.plotLeft + 2, geom.layout.plotRight - width - 2);
-        ctx.fillStyle = 'rgba(19, 23, 34, 0.88)';
-        ctx.fillRect(tagX, captionY + dy - 9, width, 15);
-        ctx.fillStyle = colour;
-        ctx.fillText(shown, tagX + 6, captionY + dy);
+      // A position shows one small badge instead of a stack of value labels:
+      // the signed percentage of the move away from entry, green while the
+      // trade is in profit and red while it is in drawdown. Shorts invert the
+      // move so a falling price still reads as positive profit.
+      if (showLabels) {
+        const markPrice = Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry;
+        const progress = levels.entry
+          ? ((markPrice - levels.entry) / levels.entry) * 100 * (long ? 1 : -1)
+          : 0;
+        const text = `${progress >= 0 ? '+' : ''}${progress.toFixed(2)}%`;
+        ctx.font = '600 10px ui-sans-serif, system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        const width = ctx.measureText(text).width + 11;
+        const tagX = clamp(left + 6, geom.layout.plotLeft + 2, geom.layout.plotRight - width - 2);
+        const tagY = boxTop + 13;
+        ctx.fillStyle = 'rgba(19, 23, 34, 0.9)';
+        ctx.fillRect(tagX, tagY - 7, width, 14);
+        ctx.fillStyle = progress >= 0 ? up : down;
+        ctx.fillText(text, tagX + 5, tagY);
+        ctx.font = '10px ui-sans-serif, system-ui, -apple-system, sans-serif';
       }
 
       // Handles once selected: a bar on the left edge slides the trade through
@@ -1696,42 +1784,54 @@ export class Chart {
     if (drawing.type === 'frvp') {
       const profile = this.volumeProfile(drawing);
       if (!profile) return;
+      const settings = this.frvpSettings(drawing);
       const left = Math.min(x1, x2);
       const right = Math.max(x1, x2);
       const width = Math.max(24, right - left);
+      const profileWidth = Math.max(8, width * (clamp(Number(settings.width) || 100, 5, 100) / 100));
+      const alignedLeft = settings.placement === 'left';
       const rect = geom.layout.candleRect;
       ctx.save();
       ctx.fillStyle = 'rgba(41, 98, 255, 0.07)';
       ctx.fillRect(left, rect.y, width, rect.h);
+      // The value area is shaded behind the histogram, TradingView-style.
+      if (settings.showValueArea) {
+        const vaTop = toY(profile.vah);
+        const vaBottom = toY(profile.val);
+        ctx.fillStyle = withAlpha(settings.vaColor, 0.1);
+        ctx.fillRect(left, Math.min(vaTop, vaBottom), width, Math.abs(vaBottom - vaTop));
+      }
       const binHeight = Math.max(1, rect.h / profile.bins);
       for (let b = 0; b < profile.bins; b++) {
         const total = profile.totals[b];
         if (!total) continue;
         const y = toY(profile.min + (b + 1) * profile.step);
-        const barWidth = (total / profile.peak) * width * 0.92;
-        ctx.fillStyle = b === profile.poc ? 'rgba(240, 185, 11, 0.8)' : 'rgba(76, 154, 255, 0.42)';
-        ctx.fillRect(right - barWidth, y, barWidth, Math.max(1, binHeight - 0.6));
+        const barWidth = (total / profile.peak) * profileWidth * 0.92;
+        ctx.fillStyle =
+          b === profile.poc && settings.showPoc
+            ? withAlpha(settings.pocColor, 0.8)
+            : withAlpha(settings.profileColor, 0.42);
+        ctx.fillRect(alignedLeft ? left : right - barWidth, y, barWidth, Math.max(1, binHeight - 0.6));
       }
       ctx.font = '10px ui-sans-serif, system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      const showLevels = (drawing.settings || {}).showLevels !== false;
-      for (const [label, value, tone] of showLevels
-        ? [
-            ['VAH', profile.vah, '#8b93a7'],
-            ['VAL', profile.val, '#8b93a7'],
-            ['POC', profile.pocPrice, '#f0b90b'],
-          ]
-        : []) {
+      const levels = [];
+      if (settings.showValueArea) {
+        levels.push(['VAH', profile.vah, settings.vaColor, true], ['VAL', profile.val, settings.vaColor, true]);
+      }
+      if (settings.showPoc) levels.push(['POC', profile.pocPrice, settings.pocColor, false]);
+      for (const [label, value, tone, dashed] of levels) {
         const y = toY(value);
         ctx.strokeStyle = tone;
-        ctx.setLineDash(label === 'POC' ? [] : [3, 3]);
+        ctx.setLineDash(dashed ? [3, 3] : []);
         ctx.lineWidth = label === 'POC' ? 1.4 : 1;
         ctx.beginPath();
         ctx.moveTo(left, Math.round(y) + 0.5);
         ctx.lineTo(right, Math.round(y) + 0.5);
         ctx.stroke();
         ctx.setLineDash([]);
+        if (!settings.showLabels) continue;
         const text = `${label} ${this.priceLabel(value)}`;
         const textWidth = Math.min(
           geom.layout.plotRight - geom.layout.plotLeft - 6,
@@ -1745,6 +1845,16 @@ export class Chart {
         ctx.fillRect(tagX, y - 8, textWidth, 16);
         ctx.fillStyle = tone;
         ctx.fillText(text, tagX + textWidth - 4, y);
+      }
+      if (settings.showValues) {
+        ctx.fillStyle = this.ui.base;
+        ctx.textAlign = alignedLeft ? 'left' : 'right';
+        ctx.fillText(
+          numberFormat(0).format(profile.total),
+          alignedLeft ? left + 4 : right - 4,
+          rect.y + 10,
+        );
+        ctx.textAlign = 'right';
       }
       // Selected profile: the two edges resize its time range, the body slides it.
       if (selected) {
@@ -1763,31 +1873,54 @@ export class Chart {
 
     if (drawing.type === 'rect') {
       ctx.fillRect(left, top, right - left, bottom - top);
+      ctx.setLineDash(style.dash);
       ctx.strokeRect(left, top, right - left, bottom - top);
+      ctx.setLineDash([]);
+      if (selected) this.drawCornerHandles(ctx, left, top, right, bottom, handleColour);
       return;
     }
 
     if (drawing.type === 'fib') {
       ctx.fillRect(left, top, right - left, bottom - top);
+      ctx.setLineDash(style.dash);
       ctx.strokeRect(left, top, right - left, bottom - top);
+      ctx.setLineDash([]);
       ctx.font = '10px ui-sans-serif, system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      for (const ratio of FIB_LEVELS) {
+      const showLabels = ((drawing.settings || {}).showLabels !== false);
+      // Fibonacci levels are continuous lines (never dotted) and can be edited
+      // per object from the settings dialog.
+      for (const ratio of this.fibLevels(drawing)) {
         const price = drawing.p1.price + (p2.price - drawing.p1.price) * ratio;
         const y = toY(price);
-        ctx.strokeStyle = ratio === 0 || ratio === 1 ? colour : 'rgba(240, 185, 11, 0.6)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash(ratio === 0 || ratio === 1 ? [] : [3, 4]);
+        ctx.strokeStyle = ratio === 0 || ratio === 1 ? colour : withAlpha(style.color, 0.7);
+        ctx.lineWidth = ratio === 0 || ratio === 1 ? style.width : 1;
         ctx.beginPath();
         ctx.moveTo(left, y);
         ctx.lineTo(right, y);
         ctx.stroke();
-        ctx.setLineDash([]);
+        if (!showLabels) continue;
         ctx.fillStyle = this.ui.strong;
         ctx.fillText(`${ratio.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')}  ${this.priceLabel(price)}`, right - 4, y - 7);
       }
+      if (selected) this.drawCornerHandles(ctx, left, top, right, bottom, handleColour);
     }
+  }
+
+  /** Square grips on the four corners of a box-shaped drawing. */
+  drawCornerHandles(ctx, left, top, right, bottom, colour) {
+    ctx.save();
+    ctx.fillStyle = colour;
+    ctx.strokeStyle = this.options.background;
+    ctx.lineWidth = 1;
+    for (const [x, y] of [[left, top], [right, top], [left, bottom], [right, bottom]]) {
+      ctx.beginPath();
+      ctx.rect(x - 3.5, y - 3.5, 7, 7);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   /** Volume-at-price histogram for a Fixed Range Volume Profile drawing. */
@@ -1849,6 +1982,7 @@ export class Chart {
       bins,
       totals,
       peak,
+      total,
       poc,
       pocPrice: min + (poc + 0.5) * step,
       vah: min + (high + 1) * step,
@@ -2018,6 +2152,43 @@ export class Chart {
     return { levels, settings, long, qty, rr, pnlAt, pnl: pnlAt(mark), riskMoney };
   }
 
+  /** Defaults for the Fixed Range Volume Profile settings dialog. */
+  frvpSettings(drawing) {
+    const stored = drawing?.settings || {};
+    const settings = {
+      rows: 24,
+      valueArea: 70,
+      placement: 'right',
+      width: 100,
+      showPoc: true,
+      showValueArea: true,
+      showLabels: true,
+      showValues: false,
+      profileColor: '#4c9aff',
+      pocColor: '#f0b90b',
+      vaColor: '#8b93a7',
+      ...stored,
+    };
+    // Workspaces saved before the label toggle was split honour the old
+    // "Show VAH / VAL / POC" flag instead of turning every label back on.
+    if (stored.showLabels === undefined && stored.showLevels !== undefined) {
+      settings.showLabels = stored.showLevels !== false;
+    }
+    return settings;
+  }
+
+  /** Fibonacci ratios for a drawing: saved custom levels or the default set. */
+  fibLevels(drawing) {
+    const custom = drawing?.settings?.levels;
+    if (Array.isArray(custom)) {
+      const values = custom
+        .map(Number)
+        .filter((value) => Number.isFinite(value) && value >= 0 && value <= 1);
+      if (values.length) return [...new Set(values)].sort((a, b) => a - b);
+    }
+    return FIB_LEVELS;
+  }
+
   getDrawing(id) {
     return this.drawings.find((item) => item.id === id) || null;
   }
@@ -2028,6 +2199,21 @@ export class Chart {
     if (!drawing) return;
     const long = drawing.type === 'longpos';
     if (patch.settings) drawing.settings = { ...(drawing.settings || {}), ...patch.settings };
+    // Any object can move or resize through its anchor points, so lines,
+    // boxes and Fibonacci drawings are editable numerically as well as by drag.
+    if (patch.points && typeof patch.points === 'object') {
+      for (const key of ['p1', 'p2']) {
+        const source = patch.points[key];
+        if (!source || !drawing[key]) continue;
+        const price = Number(source.price);
+        const index = Number(source.index);
+        drawing[key] = {
+          ...drawing[key],
+          ...(Number.isFinite(price) ? { price } : {}),
+          ...(Number.isFinite(index) ? { index } : {}),
+        };
+      }
+    }
     if (patch.levels) {
       const current = this.positionLevels(drawing) || { entry: 0, stop: 0, target: 0 };
       const next = { ...current };
@@ -2055,6 +2241,19 @@ export class Chart {
   beginDrawingDrag(drawing, point) {
     const geom = this.geom;
     if (!geom) return null;
+    // A locked object can still be selected to show its settings, but no drag
+    // may move or resize it.
+    if (drawing.locked) {
+      return {
+        drawingId: drawing.id,
+        handle: 'locked',
+        originX: point.x,
+        originY: point.y,
+        start: this.pointFromPixel(point.x, point.y),
+        origin: { p1: { ...drawing.p1 }, p2: drawing.p2 ? { ...drawing.p2 } : null },
+        moved: false,
+      };
+    }
     // The volume profile is a time-range object: its edges resize the range and
     // its body slides the whole profile, with the price span re-derived.
     if (drawing.type === 'frvp') {
@@ -2073,7 +2272,48 @@ export class Chart {
         moved: false,
       };
     }
-    if (drawing.type !== 'longpos' && drawing.type !== 'shortpos') return null;
+    // Every other object is draggable too. Lines and boxes store their anchors
+    // in bar and price space, so a drag can slide them or stretch them from an
+    // endpoint, which is what lets a trend line be lengthened on the chart.
+    if (drawing.type !== 'longpos' && drawing.type !== 'shortpos') {
+      const start = this.pointFromPixel(point.x, point.y);
+      if (!start) return null;
+      const drag = {
+        drawingId: drawing.id,
+        handle: 'body',
+        originX: point.x,
+        originY: point.y,
+        start,
+        origin: {
+          p1: { ...drawing.p1 },
+          p2: drawing.p2 ? { ...drawing.p2 } : null,
+        },
+        moved: false,
+      };
+      if (drawing.type === 'hline') {
+        drag.handle = 'price';
+        return drag;
+      }
+      const other = drawing.p2 || drawing.p1;
+      const x1 = geom.xOf(drawing.p1.index);
+      const y1 = geom.toY(drawing.p1.price);
+      const x2 = geom.xOf(other.index);
+      const y2 = geom.toY(other.price);
+      const near = (x, y) => Math.hypot(point.x - x, point.y - y) <= 13;
+      if (drawing.type === 'trendline' || drawing.type === 'measure') {
+        // Endpoint grips stretch the line; dragging the body moves both ends.
+        if (near(x1, y1)) drag.handle = 'p1';
+        else if (near(x2, y2)) drag.handle = 'p2';
+        return drag;
+      }
+      if (drawing.type === 'rect' || drawing.type === 'fib') {
+        if (near(x1, y1)) drag.handle = 'p1';
+        else if (near(x2, y2)) drag.handle = 'p2';
+        else if (near(x2, y1)) drag.handle = 'ne';
+        else if (near(x1, y2)) drag.handle = 'sw';
+      }
+      return drag;
+    }
     const levels = this.positionLevels(drawing);
     if (!levels) return null;
     const span = this.positionBounds(drawing, geom);
@@ -2112,6 +2352,7 @@ export class Chart {
       this.dragging = null;
       return;
     }
+    if (drawing.locked) return;
     if (drawing.type === 'frvp') {
       const dx = point.x - drag.originX;
       if (Math.abs(dx) > 2) drag.moved = true;
@@ -2131,6 +2372,51 @@ export class Chart {
       end = clamp(end, start + minBars, this.count - 1);
       drawing.p1 = { ...drawing.p1, index: start };
       drawing.p2 = { ...(drawing.p2 || drawing.p1), index: end };
+      this.invalidate();
+      return;
+    }
+    // Trend lines, horizontal lines, rectangles and Fibonacci objects move and
+    // resize through the anchors captured when the drag started.
+    if (drawing.type !== 'longpos' && drawing.type !== 'shortpos') {
+      const origin = drag.origin;
+      if (!origin) {
+        this.dragging = null;
+        return;
+      }
+      const current = this.pointFromPixel(point.x, point.y);
+      if (!current) return;
+      const dx = point.x - drag.originX;
+      const dy = point.y - drag.originY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
+      const shiftIndex = current.index - drag.start.index;
+      const shiftPrice = current.price - drag.start.price;
+      const p1 = { ...origin.p1 };
+      const p2 = origin.p2 ? { ...origin.p2 } : null;
+      if (drag.handle === 'body' || drag.handle === 'price') {
+        if (drag.handle === 'body') {
+          p1.index += shiftIndex;
+          if (p2) p2.index += shiftIndex;
+        }
+        p1.price += shiftPrice;
+        if (p2) p2.price += shiftPrice;
+      } else if (drag.handle === 'p1') {
+        p1.index += shiftIndex;
+        p1.price += shiftPrice;
+      } else if (drag.handle === 'p2' && p2) {
+        p2.index += shiftIndex;
+        p2.price += shiftPrice;
+      } else if (drag.handle === 'ne' && p2) {
+        p2.index += shiftIndex;
+        p1.price += shiftPrice;
+      } else if (drag.handle === 'sw' && p2) {
+        p1.index += shiftIndex;
+        p2.price += shiftPrice;
+      }
+      const maxIndex = this.count + 60;
+      drawing.p1 = { ...drawing.p1, index: clamp(p1.index, -20, maxIndex), price: p1.price };
+      if (drawing.p2 && p2) {
+        drawing.p2 = { ...drawing.p2, index: clamp(p2.index, -20, maxIndex), price: p2.price };
+      }
       this.invalidate();
       return;
     }
@@ -2509,7 +2795,7 @@ export class Chart {
 
     if (this.tool === 'eraser') {
       const hit = this.hitTestDrawing(point.x, point.y);
-      if (hit) {
+      if (hit && !hit.locked) {
         this.drawings = this.drawings.filter((item) => item.id !== hit.id);
         this.emitDrawings();
         this.invalidate();
