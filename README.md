@@ -29,10 +29,21 @@ data service, then runs both under one entrypoint.
 docker compose up --build      # or: docker build -t pyview . && docker run -p 5000:5000 pyview
 ```
 
-Then open <http://localhost:5000>. `workspace.json` and `data/` are mounted
-from the project directory by `docker-compose.yml`, so the saved workspace and
-caches survive a restart. The image is self-contained and works on any host
+Then open <http://localhost:5000>. `workspace.json` and `data/` (which holds
+the SQLite workspace, `data/pyview.db`) are mounted from the project directory
+by `docker-compose.yml`, so the saved workspace and caches survive a restart. The image is self-contained and works on any host
 with Docker (Linux, macOS, Windows/WSL).
+
+### Saved workspace
+
+The chart layout, indicators, drawings, watchlist order and the right-panel
+width live in `data/pyview.db` (SQLite). The first start imports the existing
+`workspace.json`; saves update both the database and that file, so settings
+survive stopping and restarting the app. The API shape is unchanged:
+`GET /api/workspace` returns the newest snapshot and `PUT /api/workspace`
+stores one (512 KB limit). The browser also keeps a copy and, whichever copy
+has the newer `savedAt`, wins on load, so a save made while the backend was
+down is not lost.
 
 ## Architecture
 
@@ -45,25 +56,41 @@ with Docker (Linux, macOS, Windows/WSL).
 
 ## Live data
 
-Spot prices come from **Biquote's keyless MT5 feed** (`XAUUSD`, `XAGUSD` and
-the major FX pairs). A background Python tape polls the latest ticks, and the
-browser receives them over **SSE at `/api/stream`**; the Rust edge proxies the
-stream without buffering it. The quote panel, last-price line and newest candle
-all update from the same tick.
+Spot prices come from **Biquote's keyless MT5 feed** (`XAUUSD`, `XAGUSD`, the
+major FX pairs and `BTCUSD`/`ETHUSD` for Bitcoin and Ethereum, which keep
+quoting through the weekend). A background Python tape polls the latest ticks,
+and the browser receives them over **SSE at `/api/stream`**; the Rust edge
+proxies the stream without buffering it. The quote panel, last-price line and
+newest candle all update from the same tick.
 
-Yahoo still supplies the longer history. For spot instruments the Python
-service splices the recent true-spot OHLC bars from Biquote into that history,
-shifts the older bars onto the same basis, and finishes the current bar on the
-live spot price. That removes the old COMEX futures basis from the chart while
-keeping the 1M/3M history.
+The searchable instrument list covers 22 FX crosses, gold/silver plus WTI,
+Brent, natural gas and copper, the main cash indices (DAX, FTSE, Nikkei, ASX,
+Hang Seng, CAC, Stoxx, Russell 2000, VIX) and 15 crypto pairs, all with live
+spot ticks where the feed provides them.
+
+`XAUUSD247` is a separate 24/7 gold symbol. ThinkMarkets does not expose a
+public quote API for it, so it is priced from a keyless continuous XAU/USD spot
+feed whose tick is spliced onto Yahoo's gold history — it keeps moving while
+the weekday `XAUUSD` market is shut.
+
+Intraday spot charts (1m–1h) are built **only from that same spot feed** — no
+Yahoo series, no basis shift, and the current bar finishes on the live tick, so
+the candles and the stream are one continuous series. The feed keeps a short
+window per timeframe (about 5 h of 1m, 1 d of 5m, 2 d of 15m, 4 d of 30m, 7 d of
+1h), so a longer range simply shows everything it holds; a feed outage falls
+back to the old Yahoo-spliced series instead of a blank chart.
+
+Daily and weekly spot candles still come from Yahoo, shifted onto the live spot
+basis and finished on the current price, which keeps the 1Y/5Y/max history
+without the old COMEX futures basis.
 
 `/api/live` also keeps its fast quote/bar fallback warm, and the watchlist uses
 a batched spot quote request every five seconds. The browser never calls a
 market-data provider directly.
 
-Gold spot has a daily 22:00–23:00 UTC maintenance break. During it the feed is
-marked `market closed` and the last real spot price is retained; ticks resume
-when the market reopens.
+`XAUUSD` spot has a daily 22:00–23:00 UTC maintenance break. During it the feed
+is marked `market closed` and the last real spot price is retained; ticks resume
+when the market reopens. `XAUUSD247` is unaffected.
 
 ### Chart interaction
 
@@ -92,8 +119,9 @@ when the market reopens.
   starts closed, so the chart gets the whole screen.
 - **Indicator settings:** tap or click an indicator name in the chart legend to
   open its settings dialog with every `input.*` the script declares; changes
-  redraw immediately and are saved with the workspace. The legend row is
-  underlined on hover, as in TradingView.
+  redraw immediately and are saved with the workspace. The same dialog hides or
+  removes the study, so a study can be edited and deleted straight from the
+  chart legend. The legend row is underlined on hover, as in TradingView.
 
 ### Drawing tools
 
@@ -105,13 +133,18 @@ Beyond trend line, horizontal line, rectangle, Fibonacci and measure:
   scale carries entry/target/stop markers, and the caption shows quantity,
   risk/reward and the live PnL coloured by profit or loss. Tap or click the box
   to open its settings — account size, risk %, lot size, leverage, entry, profit
-  and stop levels, qty precision. On the chart the trade is a free object:
-  drag the body to slide it through time and price, drag the bar on its left
-  edge to move it along the time axis only, and drag the target/stop/entry
-  lines to resize the levels. Levels and settings are saved with the workspace.
+  and stop levels, qty precision. The trade is a finite box on the time axis
+  (entry bar plus a 24-bar projection), not a band glued to the right edge:
+  drag the body to slide it through time and price, drag the left grip to move
+  the entry bar, drag the right grip to change how far the trade projects, and
+  drag the target/stop/entry lines to resize the levels. Levels, span and
+  settings are saved with the workspace.
 - **Fixed Range Volume Profile** — drag a time range; volume is binned over the
   prices that range traded (each bar's volume spread across its high-low), with
-  a point-of-control line and the 70% value area (VAH/VAL).
+  a point-of-control line and the value area (VAH/VAL, 70% by default). Select
+  the profile to edit its row count, value-area percentage and level labels in
+  its settings dialog, drag either edge to profile a different range, or drag
+  the body to move it.
 
 All prices on the axis, badges, legend and tools use five decimal places.
 

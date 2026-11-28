@@ -7,7 +7,7 @@ const $ = (id) => document.getElementById(id);
 
 const SNAPSHOT_KEY = 'pyview.snapshot.v1';
 const CHART_TYPES = new Set(['candles', 'hollow', 'bars', 'line', 'area', 'heikin']);
-const TABS = new Set(['summary', 'indicators', 'data', 'watchlist', 'alerts', 'settings']);
+const TABS = new Set(['summary', 'indicators', 'watchlist', 'alerts', 'settings']);
 const DEFAULT_SYMBOL = 'XAUUSD';
 const DEFAULT_NAME = 'Gold / U.S. Dollar';
 const CHART_TYPE_LABELS = {
@@ -44,6 +44,17 @@ const DEFAULT_SETTINGS = {
   lineColor: '#2962ff',
   live: false,
   chartShift: 10,
+  panelWidth: 360,
+};
+
+const PANEL_MIN_WIDTH = 260;
+const PANEL_MAX_WIDTH = 720;
+
+// Keep at least ~420px of chart next to the panel, whatever the window size.
+const clampPanelWidth = (value) => {
+  const fit = Math.max(PANEL_MIN_WIDTH, (typeof window === 'undefined' ? 1280 : window.innerWidth) - 420);
+  const max = Math.min(PANEL_MAX_WIDTH, fit);
+  return Math.min(Math.max(Math.round(Number(value) || 360), PANEL_MIN_WIDTH), max);
 };
 
 const clampShift = (value) => Math.min(Math.max(Math.round(Number(value) || 0), 0), 60);
@@ -322,6 +333,7 @@ function applySnapshot(snapshot) {
       state.settings[key] = Boolean(state.settings[key]);
     }
     state.settings.chartShift = clampShift(state.settings.chartShift);
+    state.settings.panelWidth = clampPanelWidth(snapshot.settings.panelWidth);
     if (Object.prototype.hasOwnProperty.call(snapshot.settings, 'showVolume')) {
       state.legacyShowVolume = Boolean(snapshot.settings.showVolume);
       delete (state.settings as Record<string, unknown>).showVolume;
@@ -437,11 +449,15 @@ async function loadPersistedState() {
   } catch {
     server = null;
   }
-  // The server copy is canonical while the app is online; localStorage is the
-  // fallback when the backend is unreachable. This stops an old browser
-  // snapshot from resurrecting a previous symbol or stale chart settings.
-  const chosen = server && Object.keys(server).length ? server : local;
-  return chosen ? applySnapshot(chosen) : false;
+  // Whichever copy was written last wins. A save that failed server-side
+  // (offline, 502, page closed inside the debounce) no longer resurrects an
+  // older workspace on the next load.
+  const serverAt = server && Object.keys(server).length ? Number(server.savedAt) || 0 : 0;
+  const localAt = local ? Number(local.savedAt) || 0 : 0;
+  const chosen = local && localAt > serverAt ? local : serverAt ? server : local;
+  if (chosen) applySnapshot(chosen);
+  if (chosen && chosen === local && localAt > serverAt) persistState();
+  return Boolean(chosen);
 }
 
 /* ------------------------------------------------------------------- data */
@@ -1360,6 +1376,38 @@ function renderDrawingModal() {
       return;
     }
   }
+  if (drawing.type === 'frvp') {
+    const settings = { rows: 24, valueArea: 70, showLevels: true, ...(drawing.settings || {}) };
+    addField('Rows', String(settings.rows), '1', (next) =>
+      commit({ settings: { rows: Math.max(4, Math.min(200, Number(next) || 24)) } }),
+    );
+    addField('Value area %', String(settings.valueArea), '1', (next) =>
+      commit({ settings: { valueArea: Math.max(10, Math.min(95, Number(next) || 70)) } }),
+    );
+    const row = document.createElement('label');
+    row.className = 'indicator-modal-field switch-row';
+    const caption = document.createElement('span');
+    caption.textContent = 'Show VAH / VAL / POC';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = settings.showLevels !== false;
+    input.addEventListener('change', () => commit({ settings: { showLevels: input.checked } }));
+    row.append(caption, input);
+    grid.appendChild(row);
+    body.appendChild(grid);
+    const profile = chart.volumeProfile(drawing);
+    if (profile) {
+      const note = document.createElement('p');
+      note.className = 'panel-note';
+      note.textContent = `POC ${profile.pocPrice.toFixed(chart.precision)} · VAH ${profile.vah.toFixed(chart.precision)} · VAL ${profile.val.toFixed(chart.precision)}`;
+      body.appendChild(note);
+    }
+    const frvpHint = document.createElement('p');
+    frvpHint.className = 'panel-note';
+    frvpHint.textContent = 'Drag the left or right edge on the chart to change the profiled range; drag the body to move it.';
+    body.appendChild(frvpHint);
+    return;
+  }
   body.appendChild(grid);
   const hint = document.createElement('p');
   hint.className = 'panel-note';
@@ -1974,7 +2022,6 @@ function selectTab(tab) {
   for (const pane of document.querySelectorAll('.tab-pane')) {
     pane.classList.toggle('active', pane.dataset.pane === tab);
   }
-  if (tab === 'data') renderDataTable();
   if (tab === 'watchlist') {
     renderWatchlist();
     fetchQuotes();
@@ -2120,6 +2167,7 @@ function renderSummary() {
 function renderDataTable() {
   const body = $('data-body');
   const count = $('data-count');
+  if (!body || !count) return;
   if (!state.candles.length) {
     body.innerHTML = '';
     count.textContent = '0';
@@ -2159,6 +2207,8 @@ function exportCsv() {
 
 /* --------------------------------------------------------------- watchlist */
 
+let watchDragSymbol = null;
+
 function renderWatchlist() {
   const list = $('watchlist-list');
   list.innerHTML = '';
@@ -2175,6 +2225,44 @@ function renderWatchlist() {
     const item = document.createElement('li');
     item.className = 'list-item watchlist-row';
     item.title = `Load ${symbol}`;
+    item.draggable = true;
+    item.addEventListener('dragstart', (event) => {
+      watchDragSymbol = symbol;
+      item.classList.add('dragging');
+      event.dataTransfer?.setData('text/plain', symbol);
+      if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+    });
+    item.addEventListener('dragend', () => {
+      watchDragSymbol = null;
+      item.classList.remove('dragging');
+      for (const row of list.querySelectorAll('.drop-before, .drop-after')) {
+        row.classList.remove('drop-before', 'drop-after');
+      }
+    });
+    item.addEventListener('dragover', (event) => {
+      if (!watchDragSymbol || watchDragSymbol === symbol) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+      const rect = item.getBoundingClientRect();
+      const after = event.clientY > rect.top + rect.height / 2;
+      item.classList.toggle('drop-after', after);
+      item.classList.toggle('drop-before', !after);
+    });
+    item.addEventListener('dragleave', () => item.classList.remove('drop-before', 'drop-after'));
+    item.addEventListener('drop', (event) => {
+      event.preventDefault();
+      item.classList.remove('drop-before', 'drop-after');
+      const source = watchDragSymbol;
+      if (!source || source === symbol) return;
+      const rect = item.getBoundingClientRect();
+      const after = event.clientY > rect.top + rect.height / 2;
+      const next = state.watchlist.filter((entry) => entry !== source);
+      const at = next.indexOf(symbol);
+      next.splice(after ? at + 1 : at, 0, source);
+      state.watchlist = next;
+      saveWatchlist();
+      renderWatchlist();
+    });
 
     const main = document.createElement('div');
     main.className = 'list-main';
@@ -2511,6 +2599,13 @@ function openPanel(tab) {
   if (tab) selectTab(tab);
 }
 
+function applyPanelWidth(width) {
+  const next = clampPanelWidth(width);
+  state.settings.panelWidth = next;
+  document.documentElement.style.setProperty('--panel-width', `${next}px`);
+  return next;
+}
+
 function setupPanel() {
   // On a phone the right panel is a drawer: start with the chart full screen
   // and let the panel slide over it only when it is asked for.
@@ -2520,6 +2615,41 @@ function setupPanel() {
   $('toggle-panel').addEventListener('click', () => {
     document.body.classList.toggle('panel-open');
   });
+
+  // Drag the panel's left edge to trade panel width for chart width.
+  const resizer = $('panel-resizer');
+  if (resizer) {
+    let drag = null;
+    resizer.addEventListener('pointerdown', (event) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      drag = { startX: event.clientX, startWidth: state.settings.panelWidth || 360 };
+      resizer.classList.add('dragging');
+      resizer.setPointerCapture?.(event.pointerId);
+      event.preventDefault();
+    });
+    resizer.addEventListener('pointermove', (event) => {
+      if (!drag) return;
+      applyPanelWidth(drag.startWidth - (event.clientX - drag.startX));
+    });
+    const stop = (event) => {
+      if (!drag) return;
+      drag = null;
+      resizer.classList.remove('dragging');
+      try {
+        resizer.releasePointerCapture?.(event.pointerId);
+      } catch {
+        /* capture may already be gone */
+      }
+      saveWorkspace();
+    };
+    resizer.addEventListener('pointerup', stop);
+    resizer.addEventListener('pointercancel', stop);
+    resizer.addEventListener('dblclick', () => {
+      applyPanelWidth(360);
+      saveWorkspace();
+    });
+    window.addEventListener('resize', () => applyPanelWidth(state.settings.panelWidth));
+  }
   $('close-panel').addEventListener('click', () => {
     document.body.classList.remove('panel-open');
   });
@@ -2629,7 +2759,8 @@ function setupPanel() {
   $('save-indicator').addEventListener('click', () => applyEditor(true));
   $('refresh').addEventListener('click', () => loadData());
   $('live-toggle').addEventListener('click', () => updateSetting('live', !state.settings.live));
-  $('export-csv').addEventListener('click', exportCsv);
+  const exportButton = $('export-csv');
+  if (exportButton) exportButton.addEventListener('click', exportCsv);
 
   for (const button of document.querySelectorAll('.tab')) {
     button.addEventListener('click', () => selectTab(button.dataset.tab));
@@ -2802,6 +2933,7 @@ async function boot() {
   }
 
   await loadPersistedState();
+  applyPanelWidth(state.settings.panelWidth);
   if (!state.active.length) {
     for (const id of [VOLUME_INDICATOR_ID, 'builtin:sessions', 'builtin:liquidity']) {
       const definition = BUILTIN_INDICATORS.find((item) => item.id === id);

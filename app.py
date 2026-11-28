@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -55,7 +56,82 @@ def add_cache_headers(response):
     return response
 
 WORKSPACE_PATH = Path(__file__).with_name("workspace.json")
-_workspace_lock = threading.Lock()
+WORKSPACE_DB = DATA_DIR / "pyview.db"
+_workspace_lock = threading.RLock()
+
+
+def _workspace_connect():
+    connection = sqlite3.connect(WORKSPACE_DB, timeout=10)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS workspace ("
+        "id INTEGER PRIMARY KEY CHECK (id = 1), "
+        "payload TEXT NOT NULL, "
+        "saved_at INTEGER NOT NULL)"
+    )
+    return connection
+
+
+def _workspace_upsert(payload):
+    """Store the workspace row, then mirror the legacy JSON file."""
+    encoded = json.dumps(payload)
+    saved_at = int(payload.get("savedAt") or time.time() * 1000)
+    connection = _workspace_connect()
+    try:
+        connection.execute(
+            "INSERT INTO workspace (id, payload, saved_at) VALUES (1, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, "
+            "saved_at = excluded.saved_at",
+            (encoded, saved_at),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    try:
+        temporary = WORKSPACE_PATH.with_suffix(".json.tmp")
+        temporary.write_text(encoded, encoding="utf-8")
+        os.replace(temporary, WORKSPACE_PATH)
+    except OSError:
+        pass
+
+
+def save_workspace(payload):
+    with _workspace_lock:
+        _workspace_upsert(payload)
+
+
+def load_workspace():
+    """SQLite is canonical; the JSON file seeds it on first run."""
+    with _workspace_lock:
+        row = None
+        try:
+            connection = _workspace_connect()
+            try:
+                row = connection.execute(
+                    "SELECT payload FROM workspace WHERE id = 1"
+                ).fetchone()
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            row = None
+        if row is not None:
+            try:
+                stored = json.loads(row[0])
+                if isinstance(stored, dict):
+                    return stored
+            except ValueError:
+                pass
+        try:
+            legacy = json.loads(WORKSPACE_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(legacy, dict):
+            return None
+        try:
+            _workspace_upsert(legacy)
+        except sqlite3.Error:
+            pass
+        return legacy
 
 PORT = int(os.environ.get("PYVIEW_DATA_PORT", "5000"))
 INTRADAY_CACHE_TTL = 90
@@ -97,6 +173,7 @@ RANGE_LABELS = {
 # the instruments Yahoo does carry (gold/silver futures, WTI, forex pairs, indices).
 SYMBOL_ALIASES = {
     "XAUUSD": "GC=F",
+    "XAUUSD247": "GC=F",
     "XAGUSD": "SI=F",
     "WTI": "CL=F",
     "USOIL": "CL=F",
@@ -110,6 +187,37 @@ SYMBOL_ALIASES = {
     "USDCHF": "USDCHF=X",
     "EURJPY": "EURJPY=X",
     "GBPJPY": "GBPJPY=X",
+    "AUDCAD": "AUDCAD=X",
+    "AUDCHF": "AUDCHF=X",
+    "AUDJPY": "AUDJPY=X",
+    "AUDNZD": "AUDNZD=X",
+    "CADCHF": "CADCHF=X",
+    "CADJPY": "CADJPY=X",
+    "CHFJPY": "CHFJPY=X",
+    "EURAUD": "EURAUD=X",
+    "EURCAD": "EURCAD=X",
+    "EURCHF": "EURCHF=X",
+    "EURGBP": "EURGBP=X",
+    "EURNZD": "EURNZD=X",
+    "GBPAUD": "GBPAUD=X",
+    "GBPCAD": "GBPCAD=X",
+    "GBPCHF": "GBPCHF=X",
+    "GBPNZD": "GBPNZD=X",
+    "NZDCAD": "NZDCAD=X",
+    "NZDCHF": "NZDCHF=X",
+    "NZDJPY": "NZDJPY=X",
+    "USDSGD": "USDSGD=X",
+    "USDZAR": "USDZAR=X",
+    "USDMXN": "USDMXN=X",
+    "NGAS": "NG=F",
+    "UKOIL": "BZ=F",
+    "COPPER": "HG=F",
+    "AUS200": "^AXJO",
+    "HK50": "^HSI",
+    "FRA40": "^FCHI",
+    "ESTX50": "^STOXX50E",
+    "US2000": "^RUT",
+    "VIX": "^VIX",
     "SPX": "^GSPC",
     "SPX500": "^GSPC",
     "US500": "^GSPC",
@@ -132,21 +240,78 @@ STATIC_INSTRUMENTS = [
     ("USDCAD", "U.S. Dollar / Canadian Dollar", "FX", "Currency"),
     ("USDCHF", "U.S. Dollar / Swiss Franc", "FX", "Currency"),
     ("NZDUSD", "New Zealand Dollar / U.S. Dollar", "FX", "Currency"),
+    ("AUDCAD", "Australian Dollar / Canadian Dollar", "FX", "Currency"),
+    ("AUDCHF", "Australian Dollar / Swiss Franc", "FX", "Currency"),
+    ("AUDJPY", "Australian Dollar / Japanese Yen", "FX", "Currency"),
+    ("AUDNZD", "Australian Dollar / New Zealand Dollar", "FX", "Currency"),
+    ("CADCHF", "Canadian Dollar / Swiss Franc", "FX", "Currency"),
+    ("CADJPY", "Canadian Dollar / Japanese Yen", "FX", "Currency"),
+    ("CHFJPY", "Swiss Franc / Japanese Yen", "FX", "Currency"),
+    ("EURAUD", "Euro / Australian Dollar", "FX", "Currency"),
+    ("EURCAD", "Euro / Canadian Dollar", "FX", "Currency"),
+    ("EURCHF", "Euro / Swiss Franc", "FX", "Currency"),
+    ("EURGBP", "Euro / British Pound", "FX", "Currency"),
+    ("EURNZD", "Euro / New Zealand Dollar", "FX", "Currency"),
+    ("GBPAUD", "British Pound / Australian Dollar", "FX", "Currency"),
+    ("GBPCAD", "British Pound / Canadian Dollar", "FX", "Currency"),
+    ("GBPCHF", "British Pound / Swiss Franc", "FX", "Currency"),
+    ("GBPNZD", "British Pound / New Zealand Dollar", "FX", "Currency"),
+    ("NZDCAD", "New Zealand Dollar / Canadian Dollar", "FX", "Currency"),
+    ("NZDCHF", "New Zealand Dollar / Swiss Franc", "FX", "Currency"),
+    ("NZDJPY", "New Zealand Dollar / Japanese Yen", "FX", "Currency"),
+    ("USDSGD", "U.S. Dollar / Singapore Dollar", "FX", "Currency"),
+    ("USDZAR", "U.S. Dollar / South African Rand", "FX", "Currency"),
+    ("USDMXN", "U.S. Dollar / Mexican Peso", "FX", "Currency"),
     ("XAGUSD", "Silver / U.S. Dollar", "FX", "Commodity"),
     ("WTI", "WTI Crude Oil", "NYM", "Commodity"),
+    ("UKOIL", "Brent Crude Oil", "ICE", "Commodity"),
+    ("NGAS", "Natural Gas", "NYM", "Commodity"),
+    ("COPPER", "Copper", "COMEX", "Commodity"),
+    ("XAUUSD247", "Gold 24/7", "OTC", "Commodity"),
     ("BTC-USD", "Bitcoin USD", "CCC", "Cryptocurrency"),
     ("ETH-USD", "Ethereum USD", "CCC", "Cryptocurrency"),
     ("SPX", "S&P 500", "SNP", "Index"),
     ("NAS100", "Nasdaq 100", "NASDAQ", "Index"),
     ("US30", "Dow Jones 30", "DJI", "Index"),
     ("GER40", "DAX 40", "XETRA", "Index"),
+    ("UK100", "FTSE 100", "LSE", "Index"),
+    ("JP225", "Nikkei 225", "TSE", "Index"),
+    ("AUS200", "Australia 200", "ASX", "Index"),
+    ("HK50", "Hong Kong 50", "HKEX", "Index"),
+    ("FRA40", "France 40", "EURONEXT", "Index"),
+    ("ESTX50", "Euro Stoxx 50", "EUREX", "Index"),
+    ("US2000", "Russell 2000", "NYSE", "Index"),
+    ("VIX", "CBOE Volatility Index", "CBOE", "Index"),
+    ("SOL-USD", "Solana USD", "CCC", "Cryptocurrency"),
+    ("XRP-USD", "XRP USD", "CCC", "Cryptocurrency"),
+    ("ADA-USD", "Cardano USD", "CCC", "Cryptocurrency"),
+    ("DOGE-USD", "Dogecoin USD", "CCC", "Cryptocurrency"),
+    ("LTC-USD", "Litecoin USD", "CCC", "Cryptocurrency"),
+    ("BCH-USD", "Bitcoin Cash USD", "CCC", "Cryptocurrency"),
+    ("LINK-USD", "Chainlink USD", "CCC", "Cryptocurrency"),
+    ("DOT-USD", "Polkadot USD", "CCC", "Cryptocurrency"),
+    ("AVAX-USD", "Avalanche USD", "CCC", "Cryptocurrency"),
+    ("XLM-USD", "Stellar USD", "CCC", "Cryptocurrency"),
+    ("TRX-USD", "TRON USD", "CCC", "Cryptocurrency"),
+    ("SHIB-USD", "Shiba Inu USD", "CCC", "Cryptocurrency"),
+    ("ATOM-USD", "Cosmos USD", "CCC", "Cryptocurrency"),
     ("AAPL", "Apple Inc.", "NASDAQ", "Equity"),
     ("NVDA", "NVIDIA Corporation", "NASDAQ", "Equity"),
     ("TSLA", "Tesla, Inc.", "NASDAQ", "Equity"),
 ]
 
+# Search terms traders type that are not the Yahoo symbol itself.
+SEARCH_ALIASES = {
+    "btcusd": "BTC-USD",
+    "btc": "BTC-USD",
+    "ethusd": "ETH-USD",
+    "eth": "ETH-USD",
+    "gold247": "XAUUSD247",
+}
+
 POPULAR_SYMBOLS = [
     "XAUUSD",
+    "XAUUSD247",
     "EURUSD",
     "GBPUSD",
     "USDJPY",
@@ -484,6 +649,57 @@ SPOT_SYMBOLS = {
     "USDCHF": "USDCHF",
     "EURJPY": "EURJPY",
     "GBPJPY": "GBPJPY",
+    # Biquote quotes crypto through the same MT5 tape, so BTC/ETH stream on
+    # the weekend too while Yahoo's history stays the chart backbone.
+    "BTC-USD": "BTCUSD",
+    "ETH-USD": "ETHUSD",
+    "SOL-USD": "SOLUSD",
+    "XRP-USD": "XRPUSD",
+    "ADA-USD": "ADAUSDT",
+    "DOGE-USD": "DOGEUSDT",
+    "LTC-USD": "LTCUSDT",
+    "BCH-USD": "BCHUSD",
+    "LINK-USD": "LINKUSD",
+    "DOT-USD": "DOTUSDT",
+    "AVAX-USD": "AVAXUSDT",
+    "XLM-USD": "XLMUSDT",
+    "TRX-USD": "TRXUSDT",
+    "SHIB-USD": "SHIBUSDT",
+    "ATOM-USD": "ATOMUSD",
+    "AUDCAD": "AUDCAD",
+    "AUDCHF": "AUDCHF",
+    "AUDJPY": "AUDJPY",
+    "AUDNZD": "AUDNZD",
+    "CADCHF": "CADCHF",
+    "CADJPY": "CADJPY",
+    "CHFJPY": "CHFJPY",
+    "EURAUD": "EURAUD",
+    "EURCAD": "EURCAD",
+    "EURCHF": "EURCHF",
+    "EURGBP": "EURGBP",
+    "EURNZD": "EURNZD",
+    "GBPAUD": "GBPAUD",
+    "GBPCAD": "GBPCAD",
+    "GBPCHF": "GBPCHF",
+    "GBPNZD": "GBPNZD",
+    "NZDCAD": "NZDCAD",
+    "NZDCHF": "NZDCHF",
+    "NZDJPY": "NZDJPY",
+    "USDSGD": "USDSGD",
+    "USDZAR": "USDZAR",
+    "USDMXN": "USDMXN",
+    "NGAS": "NGAS",
+    "UKOIL": "UKOIL",
+    "COPPER": "COPPERUSDT",
+    "GER40": "GER40",
+    "UK100": "UK100",
+    "JP225": "JP225",
+    "AUS200": "AUS200",
+    "HK50": "HK50",
+    "FRA40": "FRA40",
+    "ESTX50": "ESTX50",
+    "US2000": "US2000",
+    "VIX": "VIX",
 }
 SPOT_POLL = 0.1
 SPOT_IDLE = 20.0
@@ -600,6 +816,48 @@ def fetch_biquote_bars(symbol, interval, limit, max_age=1.0):
     return bars
 
 
+def fetch_biquote_history(symbol, interval, rng):
+    """Intraday candles from the spot feed alone: one continuous series.
+
+    No Yahoo history and no basis shift, so every candle and the live tick come
+    from the same tape. The feed retains a short window per timeframe (about 5h
+    of 1m, 1d of 5m, 2d of 15m, 4d of 30m, 7d of 1h), so a longer range shows
+    everything the feed holds rather than switching to another source.
+    """
+    if symbol not in SPOT_SYMBOLS or interval not in BIQUOTE_INTERVALS:
+        return None
+    started = time.perf_counter()
+    bars = fetch_biquote_bars(symbol, interval, 1000, max_age=3.0)
+    if not bars:
+        return None
+    tick = spot_tape.peek(symbol)
+    if tick and not tick.get("stale") and bars[-1][4] != tick["price"]:
+        # Copy the row: the bar cache is shared, the finishing close is not.
+        last = list(bars[-1])
+        price = tick["price"]
+        last[4] = price
+        last[2] = max(last[2], price)
+        last[3] = min(last[3], price)
+        bars[-1] = last
+    payload = {
+        "symbol": symbol,
+        "resolvedSymbol": canonical_symbol(symbol),
+        "interval": interval,
+        "range": rng,
+        "timezone": "UTC",
+        "fetchMs": round((time.perf_counter() - started) * 1000, 1),
+        "cached": False,
+        "candles": bars,
+        "basis": 0,
+        "feed": tick["feed"] if tick else "Biquote · MT5 spot",
+        "delayed": bool(tick["stale"]) if tick else False,
+        "source": "biquote",
+    }
+    if tick:
+        payload["spot"] = _spot_meta(tick)
+    return payload
+
+
 def _average(values):
     values = [value for value in values if value is not None]
     return sum(values) / len(values) if values else None
@@ -684,6 +942,123 @@ def fetch_biquote_ticks(symbols):
     return out
 
 
+# ---------------------------------------------------------------------------
+# 24/7 gold
+#
+# ThinkMarkets quotes gold around the clock as XAUUSD247, but its prices are
+# only reachable through a trading account (the public site blocks bots), so
+# the symbol is priced here from a keyless continuous XAU/USD spot feed that
+# keeps updating while the interbank market is shut. History stays on Yahoo;
+# the live tick is spliced onto it like any other spot instrument.
+# ---------------------------------------------------------------------------
+
+GOLD247_SYMBOL = "XAUUSD247"
+GOLD247_SYMBOLS = {GOLD247_SYMBOL}
+XAU_SPOT_API = "https://xaus.com/api/v1/spot"
+XAU_HISTORY_API = "https://xaus.com/api/v1/history"
+GOLD247_POLL = 10.0
+GOLD247_SPREAD = 0.30
+_gold247_lock = threading.Lock()
+_gold247_cache: tuple[float, dict] | None = None
+_gold247_prev_lock = threading.Lock()
+_gold247_prev_thread: threading.Thread | None = None
+
+
+def is_spot_symbol(symbol):
+    return symbol in SPOT_SYMBOLS or symbol in GOLD247_SYMBOLS
+
+
+def _load_gold247_previous_close():
+    try:
+        payload = http_get_json(XAU_HISTORY_API, timeout=12)
+    except Exception:
+        return
+    points = payload.get("points") if isinstance(payload, dict) else None
+    closes = []
+    for point in points or []:
+        if not isinstance(point, dict):
+            continue
+        value = _round(point.get("c"))
+        if value:
+            closes.append(value)
+    if closes:
+        _cache_set(("gold247-prev",), closes[-1])
+
+
+def _gold247_previous_close():
+    """Last completed daily close, fetched once in the background.
+
+    The history endpoint takes a few seconds, so the first tick must not wait on
+    it: the price streams as soon as it is known and the day change fills in on
+    the next refresh.
+    """
+    global _gold247_prev_thread
+    cached = _cache_get(("gold247-prev",))
+    if cached is not None:
+        return cached
+    with _gold247_prev_lock:
+        if _gold247_prev_thread is None or not _gold247_prev_thread.is_alive():
+            _gold247_prev_thread = threading.Thread(
+                target=_load_gold247_previous_close, daemon=True
+            )
+            _gold247_prev_thread.start()
+    return None
+
+
+def fetch_gold247_ticks(symbols):
+    """Normalised 24/7 XAU/USD ticks shaped like the Biquote ones."""
+    global _gold247_cache
+    wanted = list(dict.fromkeys(symbol for symbol in symbols if symbol in GOLD247_SYMBOLS))
+    if not wanted:
+        return {}
+    with _gold247_lock:
+        cached = _gold247_cache
+    if cached and time.time() - cached[0] <= GOLD247_POLL:
+        tick = cached[1]
+    else:
+        try:
+            payload = http_get_json(XAU_SPOT_API, params={"compact": "1"}, timeout=6)
+        except Exception:
+            return {symbol: dict(cached[1]) for symbol in wanted} if cached else {}
+        price = _round(payload.get("spot_usd_oz"))
+        if not price:
+            return {symbol: dict(cached[1]) for symbol in wanted} if cached else {}
+        stamp = _iso_ms(payload.get("price_as_of") or payload.get("updated_at"))
+        previous = _gold247_previous_close()
+        state = payload.get("data_state") or {}
+        stale = bool(payload.get("stale")) or str(state.get("status") or "").lower() not in ("", "fresh")
+        half = GOLD247_SPREAD / 2
+        bid = _round(price - half)
+        ask = _round(price + half)
+        tick = {
+            "symbol": GOLD247_SYMBOL,
+            "price": price,
+            "bid": bid,
+            "ask": ask,
+            "spread": _round(GOLD247_SPREAD),
+            "previousClose": previous,
+            "change": _round(price - previous) if previous else None,
+            "changePct": _round((price / previous - 1) * 100, 4) if previous else None,
+            "timestamp": stamp,
+            "receivedAt": int(time.time() * 1000),
+            "ageMs": int(float((state.get("age_seconds") or 0)) * 1000) if state else None,
+            "marketState": "open",
+            "stale": stale,
+            "source": "xaus.com",
+            "feed": "24/7 gold spot",
+        }
+        with _gold247_lock:
+            _gold247_cache = (time.time(), tick)
+    return {symbol: dict(tick) for symbol in wanted}
+
+
+def fetch_spot_ticks(symbols):
+    """Every spot tick the app can stream: Biquote MT5 plus 24/7 gold."""
+    ticks = fetch_biquote_ticks(symbols)
+    ticks.update(fetch_gold247_ticks(symbols))
+    return ticks
+
+
 class SpotTape:
     """Shared background spot ticker fed by Biquote's MT5 quote API."""
 
@@ -695,7 +1070,7 @@ class SpotTape:
 
     def subscribe(self, symbol):
         symbol = str(symbol or "").upper()
-        if symbol not in SPOT_SYMBOLS:
+        if not is_spot_symbol(symbol):
             return False
         with self.lock:
             self.subscriptions[symbol] = time.time()
@@ -725,7 +1100,7 @@ class SpotTape:
             time.sleep(SPOT_POLL)
 
     def refresh(self, symbols):
-        ticks = fetch_biquote_ticks(symbols)
+        ticks = fetch_spot_ticks(symbols)
         if not ticks:
             return
         with self.lock:
@@ -1239,6 +1614,12 @@ def search_symbols(query: str):
         if needle in symbol.lower() or needle in name.lower():
             add(symbol, name, exchange, kind)
 
+    for alias, target in SEARCH_ALIASES.items():
+        if needle in alias or alias in needle:
+            meta = resolve_meta(target)
+            if meta:
+                add(target, meta.get("name"), meta.get("exchange"), meta.get("type"))
+
     try:
         found = yf.Search(query, max_results=12, enable_fuzzy_query=True).quotes or []
     except Exception:
@@ -1325,6 +1706,12 @@ def api_history():
     if rng not in INTERVALS[interval]["ranges"]:
         return jsonify({"error": f"Range {rng} is not available for {interval} bars."}), 400
 
+    # Intraday spot charts are built from the spot feed alone, so there is no
+    # Yahoo history to shift and no seam between the candles and the live tick.
+    live_candles = fetch_biquote_history(symbol, interval, rng)
+    if live_candles:
+        return jsonify(live_candles)
+
     try:
         payload = fetch_history(symbol, interval, rng)
     except LookupError as exc:
@@ -1332,8 +1719,8 @@ def api_history():
     except RuntimeError as exc:
         return jsonify({"error": f"Could not load data: {exc}"}), 502
 
-    # The chart source is Yahoo futures/CFD history. Shift it onto the live
-    # spot basis so the newest candle, quote and last-price line all agree.
+    # Daily/weekly spot charts still start from Yahoo history. Shift it onto the
+    # live spot basis so the newest candle, quote and last-price line all agree.
     tick = spot_tape.snapshot(symbol)
     if tick:
         reference = None
@@ -1353,9 +1740,10 @@ def api_live():
     if interval not in INTERVALS:
         return jsonify({"error": f"Unsupported interval: {interval}"}), 400
     spot = spot_tape.snapshot(symbol)
-    # Intraday spot bars come straight from Biquote, so this path does not wait
-    # on Yahoo's futures tape at all. Daily/weekly candles still use the tape.
-    if spot and interval in BIQUOTE_INTERVALS:
+    # Intraday Biquote bars are authoritative for the MT5 spot symbols, so that
+    # path does not wait on Yahoo at all. 24/7 gold has no Biquote bars, so it
+    # uses the tape history shifted onto its live spot instead.
+    if spot and symbol in SPOT_SYMBOLS and interval in BIQUOTE_INTERVALS:
         return jsonify(spot_live_payload(None, spot, interval))
     payload = live_tape.snapshot(symbol, interval)
     if spot:
@@ -1371,7 +1759,7 @@ def api_stream():
     symbol = (request.args.get("symbol") or "").strip().upper()
 
     def generate():
-        if symbol not in SPOT_SYMBOLS:
+        if not is_spot_symbol(symbol):
             yield "event: unsupported\ndata: {}\n\n"
             return
         spot_tape.subscribe(symbol)
@@ -1419,7 +1807,7 @@ def api_quotes():
 
     canonical_of = {symbol: canonical_symbol(symbol) for symbol in requested}
     canonicals = list(dict.fromkeys(canonical_of[symbol] for symbol in requested))
-    spot_quotes = fetch_biquote_ticks(requested)
+    spot_quotes = fetch_spot_ticks(requested)
     quotes: dict[str, dict] = fetch_spark_quotes(canonicals)
     missing = [canonical for canonical in canonicals if canonical not in quotes]
 
@@ -1542,11 +1930,7 @@ def api_overview():
 
 @app.get("/api/workspace")
 def api_workspace_get():
-    with _workspace_lock:
-        try:
-            payload = json.loads(WORKSPACE_PATH.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return jsonify({})
+    payload = load_workspace()
     return jsonify(payload if isinstance(payload, dict) else {})
 
 
@@ -1557,17 +1941,13 @@ def api_workspace_put():
         return jsonify({"error": "Workspace payload must be a JSON object."}), 400
 
     payload["savedAt"] = int(time.time() * 1000)
-    encoded = json.dumps(payload)
-    if len(encoded) > 512_000:
+    if len(json.dumps(payload)) > 512_000:
         return jsonify({"error": "Workspace is too large."}), 413
 
-    temporary = WORKSPACE_PATH.with_suffix(".json.tmp")
-    with _workspace_lock:
-        try:
-            temporary.write_text(encoded, encoding="utf-8")
-            os.replace(temporary, WORKSPACE_PATH)
-        except OSError as exc:
-            return jsonify({"error": f"Could not persist workspace: {exc}"}), 500
+    try:
+        save_workspace(payload)
+    except (OSError, sqlite3.Error) as exc:
+        return jsonify({"error": f"Could not persist workspace: {exc}"}), 500
     return jsonify({"ok": True, "savedAt": payload["savedAt"]})
 
 

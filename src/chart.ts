@@ -41,6 +41,11 @@ const POSITION_DEFAULTS = {
   qtyPrecision: 2,
 };
 
+// A position is a finite object on the time axis, not a band glued to the right
+// edge: it starts at the entry bar and spans this many bars until its right edge
+// is dragged. TradingView's tool behaves the same way.
+const POSITION_BARS = 24;
+
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 
 // Colour and number formatting happen inside the per-frame draw loops, so the
@@ -1575,8 +1580,11 @@ export class Chart {
       const entryY = toY(levels.entry);
       const stopY = toY(levels.stop);
       const targetY = toY(levels.target);
-      const left = Math.min(x1, x2);
-      const right = geom.layout.plotRight;
+      const span = this.positionBounds(drawing, geom);
+      const left = clamp(span.left, geom.layout.plotLeft, geom.layout.plotRight);
+      const right = clamp(span.right, geom.layout.plotLeft, geom.layout.plotRight);
+      // The box is fully to the left of the viewport right now.
+      if (right - left < 1) return;
       const rewardTop = Math.min(entryY, targetY);
       const rewardBottom = Math.max(entryY, targetY);
       const riskTop = Math.min(entryY, stopY);
@@ -1663,8 +1671,11 @@ export class Chart {
       if (selected) {
         const gripTop = boxTop + 24;
         const gripBottom = Math.max(gripTop + 14, boxBottom - 10);
+        // Grips on both time edges: drag the left one to move the entry bar,
+        // the right one to change how far the trade projects into the future.
         ctx.fillStyle = 'rgba(223, 228, 238, 0.3)';
         ctx.fillRect(left - 1.5, gripTop, 4, gripBottom - gripTop);
+        ctx.fillRect(right - 2.5, gripTop, 4, gripBottom - gripTop);
         ctx.fillStyle = this.ui.strong;
         // Dots only when the box is wide enough that they cannot sit on top of
         // the level labels, which is the case on a narrow phone chart.
@@ -1704,11 +1715,14 @@ export class Chart {
       ctx.font = '10px ui-sans-serif, system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      for (const [label, value, tone] of [
-        ['VAH', profile.vah, '#8b93a7'],
-        ['VAL', profile.val, '#8b93a7'],
-        ['POC', profile.pocPrice, '#f0b90b'],
-      ]) {
+      const showLevels = (drawing.settings || {}).showLevels !== false;
+      for (const [label, value, tone] of showLevels
+        ? [
+            ['VAH', profile.vah, '#8b93a7'],
+            ['VAL', profile.val, '#8b93a7'],
+            ['POC', profile.pocPrice, '#f0b90b'],
+          ]
+        : []) {
         const y = toY(value);
         ctx.strokeStyle = tone;
         ctx.setLineDash(label === 'POC' ? [] : [3, 3]);
@@ -1731,6 +1745,12 @@ export class Chart {
         ctx.fillRect(tagX, y - 8, textWidth, 16);
         ctx.fillStyle = tone;
         ctx.fillText(text, tagX + textWidth - 4, y);
+      }
+      // Selected profile: the two edges resize its time range, the body slides it.
+      if (selected) {
+        ctx.fillStyle = 'rgba(223, 228, 238, 0.3)';
+        ctx.fillRect(left - 1.5, rect.y, 4, rect.h);
+        ctx.fillRect(right - 2.5, rect.y, 4, rect.h);
       }
       ctx.restore();
       return;
@@ -1779,7 +1799,10 @@ export class Chart {
     const from = clamp(first, 0, this.count - 1);
     const to = clamp(last, 0, this.count - 1);
     if (to - from < 1) return null;
-    const key = `${from}|${to}|${this.count}`;
+    const settings = drawing.settings || {};
+    const bins = clamp(Math.round(Number(settings.rows) || 24), 4, 200);
+    const valueArea = clamp(Number(settings.valueArea) || 70, 10, 95) / 100;
+    const key = `${from}|${to}|${this.count}|${bins}|${valueArea}`;
     const cached = this.profileCache.get(drawing);
     if (cached && cached.key === key) return cached.profile;
 
@@ -1790,7 +1813,6 @@ export class Chart {
       if (this.high[i] > max) max = this.high[i];
     }
     if (!(max > min)) return null;
-    const bins = 24;
     const step = (max - min) / bins;
     const totals = new Array(bins).fill(0);
     for (let i = from; i <= to; i++) {
@@ -1809,7 +1831,7 @@ export class Chart {
     let low = poc;
     let high = poc;
     let covered = totals[poc];
-    while (covered < total * 0.7 && (low > 0 || high < bins - 1)) {
+    while (covered < total * valueArea && (low > 0 || high < bins - 1)) {
       const below = low > 0 ? totals[low - 1] : -1;
       const above = high < bins - 1 ? totals[high + 1] : -1;
       if (above >= below) {
@@ -1871,6 +1893,14 @@ export class Chart {
         if (Math.abs(y - y1) <= 5) return drawing;
       } else if (drawing.type === 'trendline' || drawing.type === 'measure') {
         if (distanceToSegment(x, y, x1, y1, x2, y2) <= 6) return drawing;
+      } else if (drawing.type === 'frvp') {
+        // The profile spans the full candle area between its two bars, so the
+        // histogram is grabbable anywhere down the plot, not just on its two
+        // anchor prices.
+        const first = Math.min(x1, x2) - 4;
+        const last = Math.max(x1, x2) + 4;
+        const rect = geom.layout.candleRect;
+        if (x >= first && x <= last && y >= rect.y && y <= rect.y + rect.h) return drawing;
       } else if (drawing.type === 'longpos' || drawing.type === 'shortpos') {
         // The whole profit/loss box is grabbable, from the entry bar to the
         // right edge, so the trade can be dragged from anywhere inside it and
@@ -1878,7 +1908,8 @@ export class Chart {
         const levels = this.positionLevels(drawing);
         const top = levels ? Math.min(geom.toY(levels.target), geom.toY(levels.stop)) : Math.min(y1, y2);
         const bottom = levels ? Math.max(geom.toY(levels.target), geom.toY(levels.stop)) : Math.max(y1, y2);
-        if (x >= x1 - 9 && x <= geom.layout.plotRight && y >= top - 4 && y <= bottom + 4) return drawing;
+        const span = this.positionBounds(drawing, geom);
+        if (x >= span.left - 9 && x <= span.right + 9 && y >= top - 4 && y <= bottom + 4) return drawing;
       } else {
         const left = Math.min(x1, x2) - 4;
         const right = Math.max(x1, x2) + 4;
@@ -1916,7 +1947,13 @@ export class Chart {
       const risk = dragged > span * 0.015 ? dragged : Math.max(span * 0.08, Math.abs(entry) * 1e-5);
       const stop = long ? entry - risk : entry + risk;
       drawing.levels = { entry, stop, target: long ? entry + risk * 2 : entry - risk * 2 };
-      drawing.p2 = { index: drawing.p1.index, price: stop };
+      // Keep the default projection inside the visible plot when the trade is
+      // placed on the newest candle, so its right edge is there to grab instead
+      // of sitting off-screen behind the price axis.
+      const start = drawing.p1.index;
+      const viewEnd = geom ? geom.offset + geom.count - 1 : start + POSITION_BARS;
+      const end = clamp(Math.min(start + POSITION_BARS, viewEnd - 1), start + 2, start + POSITION_BARS);
+      drawing.p2 = { index: end, price: stop };
       drawing.settings = { ...POSITION_DEFAULTS, ...(drawing.settings || {}) };
     }
     this.drawings.push(drawing);
@@ -1947,6 +1984,19 @@ export class Chart {
     const long = drawing.type === 'longpos';
     const risk = Math.abs(entry - stop);
     return { entry, stop, target: long ? entry + risk * 2 : entry - risk * 2 };
+  }
+
+  /** Pixel span of a position box: the entry bar to its draggable right edge. */
+  positionBounds(drawing, geom) {
+    const startIndex = drawing.p1.index;
+    const rawEnd = drawing.p2 && Number.isFinite(drawing.p2.index) ? drawing.p2.index : startIndex + POSITION_BARS;
+    const endIndex = rawEnd > startIndex ? rawEnd : startIndex + POSITION_BARS;
+    return {
+      startIndex,
+      endIndex,
+      left: geom.xOf(startIndex),
+      right: geom.xOf(endIndex),
+    };
   }
 
   positionSettings(drawing) {
@@ -2003,31 +2053,53 @@ export class Chart {
   }
 
   beginDrawingDrag(drawing, point) {
-    if (drawing.type !== 'longpos' && drawing.type !== 'shortpos') return null;
     const geom = this.geom;
+    if (!geom) return null;
+    // The volume profile is a time-range object: its edges resize the range and
+    // its body slides the whole profile, with the price span re-derived.
+    if (drawing.type === 'frvp') {
+      const other = drawing.p2 || drawing.p1;
+      const left = geom.xOf(Math.min(drawing.p1.index, other.index));
+      const right = geom.xOf(Math.max(drawing.p1.index, other.index));
+      if (point.x < left - 9 || point.x > right + 9) return null;
+      return {
+        drawingId: drawing.id,
+        handle: point.x <= left + 7 ? 'left' : point.x >= right - 7 ? 'right' : 'body',
+        originX: point.x,
+        originY: point.y,
+        originIndex: Math.min(drawing.p1.index, other.index),
+        originEnd: Math.max(drawing.p1.index, other.index),
+        origin: null,
+        moved: false,
+      };
+    }
+    if (drawing.type !== 'longpos' && drawing.type !== 'shortpos') return null;
     const levels = this.positionLevels(drawing);
-    if (!geom || !levels) return null;
-    const left = geom.xOf(drawing.p1.index);
-    if (point.x < left - 9 || point.x > geom.layout.plotRight) return null;
-    // The bar on the left edge slides the whole trade along the time axis, the
-    // level lines resize it, and the body moves it in time and in price.
+    if (!levels) return null;
+    const span = this.positionBounds(drawing, geom);
+    if (point.x < span.left - 9 || point.x > span.right + 9) return null;
+    // The two edge handles resize the box in time, the level lines resize its
+    // prices, and the body moves the whole trade in time and in price.
     const near = (value) => Math.abs(geom.toY(value) - point.y) <= 7;
     const handle =
-      point.x <= left + 7
+      point.x <= span.left + 7
         ? 'left'
-        : near(levels.target)
-          ? 'target'
-          : near(levels.stop)
-            ? 'stop'
-            : near(levels.entry)
-              ? 'entry'
-              : 'body';
+        : point.x >= span.right - 7
+          ? 'right'
+          : near(levels.target)
+            ? 'target'
+            : near(levels.stop)
+              ? 'stop'
+              : near(levels.entry)
+                ? 'entry'
+                : 'body';
     return {
       drawingId: drawing.id,
       handle,
       originX: point.x,
       originY: point.y,
       originIndex: drawing.p1.index,
+      originEnd: span.endIndex,
       origin: { ...levels },
       moved: false,
     };
@@ -2036,8 +2108,34 @@ export class Chart {
   dragDrawing(point, geom) {
     const drag = this.dragging;
     const drawing = this.getDrawing(drag.drawingId);
+    if (!drawing) {
+      this.dragging = null;
+      return;
+    }
+    if (drawing.type === 'frvp') {
+      const dx = point.x - drag.originX;
+      if (Math.abs(dx) > 2) drag.moved = true;
+      const bars = dx / Math.max(0.0001, geom.barWidth);
+      const minBars = 2;
+      let start = drag.originIndex;
+      let end = drag.originEnd;
+      if (drag.handle === 'body') {
+        start += bars;
+        end += bars;
+      } else if (drag.handle === 'left') {
+        start = Math.min(start + bars, end - minBars);
+      } else if (drag.handle === 'right') {
+        end = Math.max(end + bars, start + minBars);
+      }
+      start = clamp(start, 0, this.count - 1);
+      end = clamp(end, start + minBars, this.count - 1);
+      drawing.p1 = { ...drawing.p1, index: start };
+      drawing.p2 = { ...(drawing.p2 || drawing.p1), index: end };
+      this.invalidate();
+      return;
+    }
     const levels = this.positionLevels(drawing);
-    if (!drawing || !levels) {
+    if (!levels) {
       this.dragging = null;
       return;
     }
@@ -2045,7 +2143,8 @@ export class Chart {
     const dy = point.y - drag.originY;
     if (Math.abs(dx) > 2 || Math.abs(dy) > 2) drag.moved = true;
     const next = { ...drag.origin };
-    if (drag.handle !== 'left') {
+    const resizesTime = drag.handle === 'left' || drag.handle === 'right';
+    if (!resizesTime) {
       const shift = geom.toPrice(point.y) - geom.toPrice(drag.originY);
       if (drag.handle === 'body') {
         next.entry += shift;
@@ -2062,13 +2161,25 @@ export class Chart {
       next.stop = Math.max(next.stop, next.entry + Math.abs(next.entry) * 1e-6);
       next.target = Math.min(next.target, next.entry - Math.abs(next.entry) * 1e-6);
     }
-    // Dragging the body or the left bar also slides the trade through time, so
-    // it can be parked on any bar instead of staying welded to the first click.
-    const bars = drag.handle === 'body' || drag.handle === 'left' ? dx / Math.max(0.0001, geom.barWidth) : 0;
-    const index = clamp((drag.originIndex ?? drawing.p1.index) + bars, -20, this.count + 60);
+    // The body slides the whole trade through time, the left grip moves the
+    // entry bar, and the right grip stretches or shrinks the projection.
+    const minBars = 1;
+    const bars = dx / Math.max(0.0001, geom.barWidth);
+    let startIndex = drag.originIndex ?? drawing.p1.index;
+    let endIndex = drag.originEnd ?? startIndex + POSITION_BARS;
+    if (drag.handle === 'body') {
+      startIndex += bars;
+      endIndex += bars;
+    } else if (drag.handle === 'left') {
+      startIndex = Math.min(startIndex + bars, endIndex - minBars);
+    } else if (drag.handle === 'right') {
+      endIndex = Math.max(endIndex + bars, startIndex + minBars);
+    }
+    const index = clamp(startIndex, -20, this.count + 60);
+    const end = clamp(endIndex, index + minBars, this.count + 120);
     drawing.levels = next;
     drawing.p1 = { ...drawing.p1, index, price: next.entry };
-    drawing.p2 = { ...(drawing.p2 || drawing.p1), index, price: next.stop };
+    drawing.p2 = { ...(drawing.p2 || drawing.p1), index: end, price: next.stop };
     this.invalidate();
   }
 

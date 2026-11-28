@@ -169,11 +169,11 @@
         </section>
 
         <aside class="panel" aria-label="Watchlist and details">
+          <div id="panel-resizer" class="panel-resizer" role="separator" aria-orientation="vertical" title="Drag to resize the panel"></div>
           <header class="panel-header">
             <nav class="tabs" id="panel-tabs" aria-label="Panel tabs">
               <button class="tab active" data-tab="watchlist" type="button">Watchlist</button>
               <button class="tab" data-tab="indicators" type="button">Indicators</button>
-              <button class="tab" data-tab="data" type="button">Data</button>
               <button class="tab" data-tab="summary" type="button">Summary</button>
               <button class="tab" data-tab="alerts" type="button">Alerts</button>
               <button class="tab" data-tab="settings" type="button">Settings</button>
@@ -251,29 +251,6 @@
                   <code>ta</code> library. Use <code>Ctrl/Cmd + Enter</code> to run.
                 </p>
               </section>
-            </section>
-
-            <section class="tab-pane" data-pane="data">
-              <div class="section-head">
-                <h3>Bars <span id="data-count" class="badge">0</span></h3>
-                <button id="export-csv" class="btn small" type="button">Export CSV</button>
-              </div>
-              <div class="data-table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>Time</th>
-                      <th>O</th>
-                      <th>H</th>
-                      <th>L</th>
-                      <th>C</th>
-                      <th>Vol</th>
-                    </tr>
-                  </thead>
-                  <tbody id="data-body"></tbody>
-                </table>
-              </div>
-              <p class="panel-note" id="data-note"></p>
             </section>
 
             <section class="tab-pane" data-pane="summary">
@@ -366,8 +343,8 @@
                 <button id="settings-clear-drawings" class="btn small" type="button">Clear drawings</button>
               </div>
               <p class="panel-note">
-                Settings, indicators, scripts, drawings and the watchlist are saved to this machine
-                (workspace.json) and to your browser, so they survive restarts.
+                Settings, indicators, scripts, drawings and the watchlist are saved to a local
+                SQLite database (data/pyview.db) and to your browser, so they survive restarts.
               </p>
             </section>
           </div>

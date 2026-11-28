@@ -39,6 +39,7 @@ var POSITION_DEFAULTS = {
   leverage: 1,
   qtyPrecision: 2
 };
+var POSITION_BARS = 24;
 var clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 var alphaCache = /* @__PURE__ */ new Map();
 function withAlpha(hex, alpha) {
@@ -1371,8 +1372,10 @@ var Chart = class {
       const entryY = toY(levels.entry);
       const stopY = toY(levels.stop);
       const targetY = toY(levels.target);
-      const left2 = Math.min(x1, x2);
-      const right2 = geom.layout.plotRight;
+      const span = this.positionBounds(drawing, geom);
+      const left2 = clamp(span.left, geom.layout.plotLeft, geom.layout.plotRight);
+      const right2 = clamp(span.right, geom.layout.plotLeft, geom.layout.plotRight);
+      if (right2 - left2 < 1) return;
       const rewardTop = Math.min(entryY, targetY);
       const rewardBottom = Math.max(entryY, targetY);
       const riskTop = Math.min(entryY, stopY);
@@ -1450,6 +1453,7 @@ var Chart = class {
         const gripBottom = Math.max(gripTop + 14, boxBottom - 10);
         ctx.fillStyle = "rgba(223, 228, 238, 0.3)";
         ctx.fillRect(left2 - 1.5, gripTop, 4, gripBottom - gripTop);
+        ctx.fillRect(right2 - 2.5, gripTop, 4, gripBottom - gripTop);
         ctx.fillStyle = this.ui.strong;
         for (const value of right2 - left2 < 130 ? [] : [levels.target, levels.entry, levels.stop]) {
           const y = toY(value);
@@ -1484,11 +1488,12 @@ var Chart = class {
       ctx.font = "10px ui-sans-serif, system-ui, -apple-system, sans-serif";
       ctx.textAlign = "right";
       ctx.textBaseline = "middle";
-      for (const [label, value, tone] of [
+      const showLevels = (drawing.settings || {}).showLevels !== false;
+      for (const [label, value, tone] of showLevels ? [
         ["VAH", profile.vah, "#8b93a7"],
         ["VAL", profile.val, "#8b93a7"],
         ["POC", profile.pocPrice, "#f0b90b"]
-      ]) {
+      ] : []) {
         const y = toY(value);
         ctx.strokeStyle = tone;
         ctx.setLineDash(label === "POC" ? [] : [3, 3]);
@@ -1511,6 +1516,11 @@ var Chart = class {
         ctx.fillRect(tagX, y - 8, textWidth, 16);
         ctx.fillStyle = tone;
         ctx.fillText(text, tagX + textWidth - 4, y);
+      }
+      if (selected) {
+        ctx.fillStyle = "rgba(223, 228, 238, 0.3)";
+        ctx.fillRect(left2 - 1.5, rect.y, 4, rect.h);
+        ctx.fillRect(right2 - 2.5, rect.y, 4, rect.h);
       }
       ctx.restore();
       return;
@@ -1555,7 +1565,10 @@ var Chart = class {
     const from = clamp(first, 0, this.count - 1);
     const to = clamp(last2, 0, this.count - 1);
     if (to - from < 1) return null;
-    const key = `${from}|${to}|${this.count}`;
+    const settings = drawing.settings || {};
+    const bins = clamp(Math.round(Number(settings.rows) || 24), 4, 200);
+    const valueArea = clamp(Number(settings.valueArea) || 70, 10, 95) / 100;
+    const key = `${from}|${to}|${this.count}|${bins}|${valueArea}`;
     const cached = this.profileCache.get(drawing);
     if (cached && cached.key === key) return cached.profile;
     let min = Infinity;
@@ -1565,7 +1578,6 @@ var Chart = class {
       if (this.high[i] > max) max = this.high[i];
     }
     if (!(max > min)) return null;
-    const bins = 24;
     const step = (max - min) / bins;
     const totals = new Array(bins).fill(0);
     for (let i = from; i <= to; i++) {
@@ -1583,7 +1595,7 @@ var Chart = class {
     let low = poc;
     let high = poc;
     let covered = totals[poc];
-    while (covered < total * 0.7 && (low > 0 || high < bins - 1)) {
+    while (covered < total * valueArea && (low > 0 || high < bins - 1)) {
       const below = low > 0 ? totals[low - 1] : -1;
       const above = high < bins - 1 ? totals[high + 1] : -1;
       if (above >= below) {
@@ -1642,11 +1654,17 @@ var Chart = class {
         if (Math.abs(y - y1) <= 5) return drawing;
       } else if (drawing.type === "trendline" || drawing.type === "measure") {
         if (distanceToSegment(x, y, x1, y1, x2, y2) <= 6) return drawing;
+      } else if (drawing.type === "frvp") {
+        const first = Math.min(x1, x2) - 4;
+        const last2 = Math.max(x1, x2) + 4;
+        const rect = geom.layout.candleRect;
+        if (x >= first && x <= last2 && y >= rect.y && y <= rect.y + rect.h) return drawing;
       } else if (drawing.type === "longpos" || drawing.type === "shortpos") {
         const levels = this.positionLevels(drawing);
         const top = levels ? Math.min(geom.toY(levels.target), geom.toY(levels.stop)) : Math.min(y1, y2);
         const bottom = levels ? Math.max(geom.toY(levels.target), geom.toY(levels.stop)) : Math.max(y1, y2);
-        if (x >= x1 - 9 && x <= geom.layout.plotRight && y >= top - 4 && y <= bottom + 4) return drawing;
+        const span = this.positionBounds(drawing, geom);
+        if (x >= span.left - 9 && x <= span.right + 9 && y >= top - 4 && y <= bottom + 4) return drawing;
       } else {
         const left = Math.min(x1, x2) - 4;
         const right = Math.max(x1, x2) + 4;
@@ -1677,7 +1695,10 @@ var Chart = class {
       const risk = dragged > span * 0.015 ? dragged : Math.max(span * 0.08, Math.abs(entry) * 1e-5);
       const stop = long ? entry - risk : entry + risk;
       drawing.levels = { entry, stop, target: long ? entry + risk * 2 : entry - risk * 2 };
-      drawing.p2 = { index: drawing.p1.index, price: stop };
+      const start = drawing.p1.index;
+      const viewEnd = geom ? geom.offset + geom.count - 1 : start + POSITION_BARS;
+      const end = clamp(Math.min(start + POSITION_BARS, viewEnd - 1), start + 2, start + POSITION_BARS);
+      drawing.p2 = { index: end, price: stop };
       drawing.settings = { ...POSITION_DEFAULTS, ...drawing.settings || {} };
     }
     this.drawings.push(drawing);
@@ -1705,6 +1726,18 @@ var Chart = class {
     const long = drawing.type === "longpos";
     const risk = Math.abs(entry - stop);
     return { entry, stop, target: long ? entry + risk * 2 : entry - risk * 2 };
+  }
+  /** Pixel span of a position box: the entry bar to its draggable right edge. */
+  positionBounds(drawing, geom) {
+    const startIndex = drawing.p1.index;
+    const rawEnd = drawing.p2 && Number.isFinite(drawing.p2.index) ? drawing.p2.index : startIndex + POSITION_BARS;
+    const endIndex = rawEnd > startIndex ? rawEnd : startIndex + POSITION_BARS;
+    return {
+      startIndex,
+      endIndex,
+      left: geom.xOf(startIndex),
+      right: geom.xOf(endIndex)
+    };
   }
   positionSettings(drawing) {
     return { ...POSITION_DEFAULTS, ...drawing?.settings || {} };
@@ -1754,20 +1787,38 @@ var Chart = class {
     this.invalidate();
   }
   beginDrawingDrag(drawing, point) {
-    if (drawing.type !== "longpos" && drawing.type !== "shortpos") return null;
     const geom = this.geom;
+    if (!geom) return null;
+    if (drawing.type === "frvp") {
+      const other = drawing.p2 || drawing.p1;
+      const left = geom.xOf(Math.min(drawing.p1.index, other.index));
+      const right = geom.xOf(Math.max(drawing.p1.index, other.index));
+      if (point.x < left - 9 || point.x > right + 9) return null;
+      return {
+        drawingId: drawing.id,
+        handle: point.x <= left + 7 ? "left" : point.x >= right - 7 ? "right" : "body",
+        originX: point.x,
+        originY: point.y,
+        originIndex: Math.min(drawing.p1.index, other.index),
+        originEnd: Math.max(drawing.p1.index, other.index),
+        origin: null,
+        moved: false
+      };
+    }
+    if (drawing.type !== "longpos" && drawing.type !== "shortpos") return null;
     const levels = this.positionLevels(drawing);
-    if (!geom || !levels) return null;
-    const left = geom.xOf(drawing.p1.index);
-    if (point.x < left - 9 || point.x > geom.layout.plotRight) return null;
+    if (!levels) return null;
+    const span = this.positionBounds(drawing, geom);
+    if (point.x < span.left - 9 || point.x > span.right + 9) return null;
     const near = (value) => Math.abs(geom.toY(value) - point.y) <= 7;
-    const handle = point.x <= left + 7 ? "left" : near(levels.target) ? "target" : near(levels.stop) ? "stop" : near(levels.entry) ? "entry" : "body";
+    const handle = point.x <= span.left + 7 ? "left" : point.x >= span.right - 7 ? "right" : near(levels.target) ? "target" : near(levels.stop) ? "stop" : near(levels.entry) ? "entry" : "body";
     return {
       drawingId: drawing.id,
       handle,
       originX: point.x,
       originY: point.y,
       originIndex: drawing.p1.index,
+      originEnd: span.endIndex,
       origin: { ...levels },
       moved: false
     };
@@ -1775,8 +1826,34 @@ var Chart = class {
   dragDrawing(point, geom) {
     const drag = this.dragging;
     const drawing = this.getDrawing(drag.drawingId);
+    if (!drawing) {
+      this.dragging = null;
+      return;
+    }
+    if (drawing.type === "frvp") {
+      const dx2 = point.x - drag.originX;
+      if (Math.abs(dx2) > 2) drag.moved = true;
+      const bars2 = dx2 / Math.max(1e-4, geom.barWidth);
+      const minBars2 = 2;
+      let start = drag.originIndex;
+      let end2 = drag.originEnd;
+      if (drag.handle === "body") {
+        start += bars2;
+        end2 += bars2;
+      } else if (drag.handle === "left") {
+        start = Math.min(start + bars2, end2 - minBars2);
+      } else if (drag.handle === "right") {
+        end2 = Math.max(end2 + bars2, start + minBars2);
+      }
+      start = clamp(start, 0, this.count - 1);
+      end2 = clamp(end2, start + minBars2, this.count - 1);
+      drawing.p1 = { ...drawing.p1, index: start };
+      drawing.p2 = { ...drawing.p2 || drawing.p1, index: end2 };
+      this.invalidate();
+      return;
+    }
     const levels = this.positionLevels(drawing);
-    if (!drawing || !levels) {
+    if (!levels) {
       this.dragging = null;
       return;
     }
@@ -1784,7 +1861,8 @@ var Chart = class {
     const dy = point.y - drag.originY;
     if (Math.abs(dx) > 2 || Math.abs(dy) > 2) drag.moved = true;
     const next = { ...drag.origin };
-    if (drag.handle !== "left") {
+    const resizesTime = drag.handle === "left" || drag.handle === "right";
+    if (!resizesTime) {
       const shift = geom.toPrice(point.y) - geom.toPrice(drag.originY);
       if (drag.handle === "body") {
         next.entry += shift;
@@ -1801,11 +1879,23 @@ var Chart = class {
       next.stop = Math.max(next.stop, next.entry + Math.abs(next.entry) * 1e-6);
       next.target = Math.min(next.target, next.entry - Math.abs(next.entry) * 1e-6);
     }
-    const bars = drag.handle === "body" || drag.handle === "left" ? dx / Math.max(1e-4, geom.barWidth) : 0;
-    const index = clamp((drag.originIndex ?? drawing.p1.index) + bars, -20, this.count + 60);
+    const minBars = 1;
+    const bars = dx / Math.max(1e-4, geom.barWidth);
+    let startIndex = drag.originIndex ?? drawing.p1.index;
+    let endIndex = drag.originEnd ?? startIndex + POSITION_BARS;
+    if (drag.handle === "body") {
+      startIndex += bars;
+      endIndex += bars;
+    } else if (drag.handle === "left") {
+      startIndex = Math.min(startIndex + bars, endIndex - minBars);
+    } else if (drag.handle === "right") {
+      endIndex = Math.max(endIndex + bars, startIndex + minBars);
+    }
+    const index = clamp(startIndex, -20, this.count + 60);
+    const end = clamp(endIndex, index + minBars, this.count + 120);
     drawing.levels = next;
     drawing.p1 = { ...drawing.p1, index, price: next.entry };
-    drawing.p2 = { ...drawing.p2 || drawing.p1, index, price: next.stop };
+    drawing.p2 = { ...drawing.p2 || drawing.p1, index: end, price: next.stop };
     this.invalidate();
   }
   /* --------------------------------------------------------------- overlay */
@@ -3118,8 +3208,11 @@ function luxStructure(length) {
   return { pivots, events }
 }
 
-function luxOrderBlocks(events, maxBlocks) {
+function luxOrderBlocks(events, maxBlocks, projection) {
   const found = []
+  // Every block projects the same distance from its origin bar, so the boxes
+  // read as one consistent set instead of some long and some stubby.
+  const span = Math.max(4, Math.round(projection || 60))
   const recent = events.slice(-Math.max(6, Math.round(maxBlocks) * 2))
   for (const event of recent) {
     let left = -1
@@ -3131,12 +3224,13 @@ function luxOrderBlocks(events, maxBlocks) {
     if (left < 0) continue
     const top = candles.high[left]
     const bottom = candles.low[left]
-    let end = candles.close.length - 1
+    let end = left + span
     let mitigated = false
     for (let j = left + 1; j < candles.close.length; j++) {
       const broken = event.type === 'bull' ? candles.close[j] < bottom : candles.close[j] > top
-      if (broken) { end = j; mitigated = true; break }
+      if (broken) { end = Math.min(j, left + span); mitigated = true; break }
     }
+    if (end <= left) end = left + 2
     found.push({ type: event.type, left, top, bottom, end, mitigated })
   }
   return found.slice(-maxBlocks)
@@ -3423,6 +3517,7 @@ const showStructure = input.bool('Market structure (BOS / CHoCH)', true)
 const showSwingPoints = input.bool('Swing points (HH / HL / LH / LL)', false)
 const showOb = input.bool('Order blocks', true)
 const maxOb = input.number('Max order blocks', 5)
+const obProjection = input.number('Order block projection (bars)', 60)
 const showFvg = input.bool('Fair value gaps', true)
 const maxFvg = input.number('Max FVGs', 20)
 const fvgExtend = input.number('FVG extension (bars)', 20)
@@ -3465,7 +3560,7 @@ if (showSwingPoints) {
 }
 
 if (showOb) {
-  for (const ob of luxOrderBlocks(structure.events, maxOb)) {
+  for (const ob of luxOrderBlocks(structure.events, maxOb, obProjection)) {
     if (ob.mitigated) continue
     const color = ob.type === 'bull' ? bullCol : bearCol
     box(ob.left, ob.end, ob.top, ob.bottom, {
@@ -3561,10 +3656,11 @@ ${LUX_HELPERS}
 
 const swingLength = input.number('Swing length', 10)
 const maxBlocks = input.number('Max blocks', 5)
+const projection = input.number('Projection (bars)', 60)
 const showMitigated = input.bool('Show mitigated blocks', false)
 const structure = luxStructure(swingLength)
 
-for (const ob of luxOrderBlocks(structure.events, maxBlocks * 4)) {
+for (const ob of luxOrderBlocks(structure.events, maxBlocks * 4, projection)) {
   if (ob.mitigated && !showMitigated) continue
   const color = ob.type === 'bull' ? '#26a69a' : '#ef5350'
   box(ob.left, ob.end, ob.top, ob.bottom, {
@@ -5142,7 +5238,7 @@ function initFactory() {
 var $ = (id) => document.getElementById(id);
 var SNAPSHOT_KEY = "pyview.snapshot.v1";
 var CHART_TYPES = /* @__PURE__ */ new Set(["candles", "hollow", "bars", "line", "area", "heikin"]);
-var TABS = /* @__PURE__ */ new Set(["summary", "indicators", "data", "watchlist", "alerts", "settings"]);
+var TABS = /* @__PURE__ */ new Set(["summary", "indicators", "watchlist", "alerts", "settings"]);
 var DEFAULT_SYMBOL = "XAUUSD";
 var DEFAULT_NAME = "Gold / U.S. Dollar";
 var CHART_TYPE_LABELS = {
@@ -5177,7 +5273,15 @@ var DEFAULT_SETTINGS = {
   wickVisible: true,
   lineColor: "#2962ff",
   live: false,
-  chartShift: 10
+  chartShift: 10,
+  panelWidth: 360
+};
+var PANEL_MIN_WIDTH = 260;
+var PANEL_MAX_WIDTH = 720;
+var clampPanelWidth = (value) => {
+  const fit = Math.max(PANEL_MIN_WIDTH, (typeof window === "undefined" ? 1280 : window.innerWidth) - 420);
+  const max = Math.min(PANEL_MAX_WIDTH, fit);
+  return Math.min(Math.max(Math.round(Number(value) || 360), PANEL_MIN_WIDTH), max);
 };
 var clampShift = (value) => Math.min(Math.max(Math.round(Number(value) || 0), 0), 60);
 var chart = new Chart($("chart"), $("chart-overlay"));
@@ -5404,6 +5508,7 @@ function applySnapshot(snapshot) {
       state.settings[key] = Boolean(state.settings[key]);
     }
     state.settings.chartShift = clampShift(state.settings.chartShift);
+    state.settings.panelWidth = clampPanelWidth(snapshot.settings.panelWidth);
     if (Object.prototype.hasOwnProperty.call(snapshot.settings, "showVolume")) {
       state.legacyShowVolume = Boolean(snapshot.settings.showVolume);
       delete state.settings.showVolume;
@@ -5499,8 +5604,12 @@ async function loadPersistedState() {
   } catch {
     server = null;
   }
-  const chosen = server && Object.keys(server).length ? server : local;
-  return chosen ? applySnapshot(chosen) : false;
+  const serverAt = server && Object.keys(server).length ? Number(server.savedAt) || 0 : 0;
+  const localAt = local ? Number(local.savedAt) || 0 : 0;
+  const chosen = local && localAt > serverAt ? local : serverAt ? server : local;
+  if (chosen) applySnapshot(chosen);
+  if (chosen && chosen === local && localAt > serverAt) persistState();
+  return Boolean(chosen);
 }
 function historyTtl() {
   return INTRADAY.has(state.interval) ? 15e3 : 6e4;
@@ -6321,6 +6430,44 @@ function renderDrawingModal() {
       return;
     }
   }
+  if (drawing.type === "frvp") {
+    const settings2 = { rows: 24, valueArea: 70, showLevels: true, ...drawing.settings || {} };
+    addField(
+      "Rows",
+      String(settings2.rows),
+      "1",
+      (next) => commit({ settings: { rows: Math.max(4, Math.min(200, Number(next) || 24)) } })
+    );
+    addField(
+      "Value area %",
+      String(settings2.valueArea),
+      "1",
+      (next) => commit({ settings: { valueArea: Math.max(10, Math.min(95, Number(next) || 70)) } })
+    );
+    const row = document.createElement("label");
+    row.className = "indicator-modal-field switch-row";
+    const caption = document.createElement("span");
+    caption.textContent = "Show VAH / VAL / POC";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = settings2.showLevels !== false;
+    input.addEventListener("change", () => commit({ settings: { showLevels: input.checked } }));
+    row.append(caption, input);
+    grid.appendChild(row);
+    body.appendChild(grid);
+    const profile = chart.volumeProfile(drawing);
+    if (profile) {
+      const note = document.createElement("p");
+      note.className = "panel-note";
+      note.textContent = `POC ${profile.pocPrice.toFixed(chart.precision)} \xB7 VAH ${profile.vah.toFixed(chart.precision)} \xB7 VAL ${profile.val.toFixed(chart.precision)}`;
+      body.appendChild(note);
+    }
+    const frvpHint = document.createElement("p");
+    frvpHint.className = "panel-note";
+    frvpHint.textContent = "Drag the left or right edge on the chart to change the profiled range; drag the body to move it.";
+    body.appendChild(frvpHint);
+    return;
+  }
   body.appendChild(grid);
   const hint = document.createElement("p");
   hint.className = "panel-note";
@@ -6850,7 +6997,6 @@ function selectTab(tab) {
   for (const pane of document.querySelectorAll(".tab-pane")) {
     pane.classList.toggle("active", pane.dataset.pane === tab);
   }
-  if (tab === "data") renderDataTable();
   if (tab === "watchlist") {
     renderWatchlist();
     fetchQuotes();
@@ -6972,6 +7118,7 @@ function renderSummary() {
 function renderDataTable() {
   const body = $("data-body");
   const count = $("data-count");
+  if (!body || !count) return;
   if (!state.candles.length) {
     body.innerHTML = "";
     count.textContent = "0";
@@ -7003,6 +7150,7 @@ function exportCsv() {
   }
   downloadBlob(lines.join("\n"), `${state.symbol}-${state.interval}.csv`, "text/csv;charset=utf-8");
 }
+var watchDragSymbol = null;
 function renderWatchlist() {
   const list = $("watchlist-list");
   list.innerHTML = "";
@@ -7018,6 +7166,44 @@ function renderWatchlist() {
     const item = document.createElement("li");
     item.className = "list-item watchlist-row";
     item.title = `Load ${symbol}`;
+    item.draggable = true;
+    item.addEventListener("dragstart", (event) => {
+      watchDragSymbol = symbol;
+      item.classList.add("dragging");
+      event.dataTransfer?.setData("text/plain", symbol);
+      if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+    });
+    item.addEventListener("dragend", () => {
+      watchDragSymbol = null;
+      item.classList.remove("dragging");
+      for (const row of list.querySelectorAll(".drop-before, .drop-after")) {
+        row.classList.remove("drop-before", "drop-after");
+      }
+    });
+    item.addEventListener("dragover", (event) => {
+      if (!watchDragSymbol || watchDragSymbol === symbol) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      const rect = item.getBoundingClientRect();
+      const after = event.clientY > rect.top + rect.height / 2;
+      item.classList.toggle("drop-after", after);
+      item.classList.toggle("drop-before", !after);
+    });
+    item.addEventListener("dragleave", () => item.classList.remove("drop-before", "drop-after"));
+    item.addEventListener("drop", (event) => {
+      event.preventDefault();
+      item.classList.remove("drop-before", "drop-after");
+      const source = watchDragSymbol;
+      if (!source || source === symbol) return;
+      const rect = item.getBoundingClientRect();
+      const after = event.clientY > rect.top + rect.height / 2;
+      const next = state.watchlist.filter((entry) => entry !== source);
+      const at = next.indexOf(symbol);
+      next.splice(after ? at + 1 : at, 0, source);
+      state.watchlist = next;
+      saveWatchlist();
+      renderWatchlist();
+    });
     const main = document.createElement("div");
     main.className = "list-main";
     const head = document.createElement("div");
@@ -7311,6 +7497,12 @@ function openPanel(tab) {
   document.body.classList.add("panel-open");
   if (tab) selectTab(tab);
 }
+function applyPanelWidth(width) {
+  const next = clampPanelWidth(width);
+  state.settings.panelWidth = next;
+  document.documentElement.style.setProperty("--panel-width", `${next}px`);
+  return next;
+}
 function setupPanel() {
   if (window.matchMedia("(max-width: 720px)").matches) {
     document.body.classList.remove("panel-open");
@@ -7318,6 +7510,38 @@ function setupPanel() {
   $("toggle-panel").addEventListener("click", () => {
     document.body.classList.toggle("panel-open");
   });
+  const resizer = $("panel-resizer");
+  if (resizer) {
+    let drag = null;
+    resizer.addEventListener("pointerdown", (event) => {
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      drag = { startX: event.clientX, startWidth: state.settings.panelWidth || 360 };
+      resizer.classList.add("dragging");
+      resizer.setPointerCapture?.(event.pointerId);
+      event.preventDefault();
+    });
+    resizer.addEventListener("pointermove", (event) => {
+      if (!drag) return;
+      applyPanelWidth(drag.startWidth - (event.clientX - drag.startX));
+    });
+    const stop = (event) => {
+      if (!drag) return;
+      drag = null;
+      resizer.classList.remove("dragging");
+      try {
+        resizer.releasePointerCapture?.(event.pointerId);
+      } catch {
+      }
+      saveWorkspace();
+    };
+    resizer.addEventListener("pointerup", stop);
+    resizer.addEventListener("pointercancel", stop);
+    resizer.addEventListener("dblclick", () => {
+      applyPanelWidth(360);
+      saveWorkspace();
+    });
+    window.addEventListener("resize", () => applyPanelWidth(state.settings.panelWidth));
+  }
   $("close-panel").addEventListener("click", () => {
     document.body.classList.remove("panel-open");
   });
@@ -7418,7 +7642,8 @@ function setupPanel() {
   $("save-indicator").addEventListener("click", () => applyEditor(true));
   $("refresh").addEventListener("click", () => loadData());
   $("live-toggle").addEventListener("click", () => updateSetting("live", !state.settings.live));
-  $("export-csv").addEventListener("click", exportCsv);
+  const exportButton = $("export-csv");
+  if (exportButton) exportButton.addEventListener("click", exportCsv);
   for (const button of document.querySelectorAll(".tab")) {
     button.addEventListener("click", () => selectTab(button.dataset.tab));
   }
@@ -7577,6 +7802,7 @@ async function boot() {
     return;
   }
   await loadPersistedState();
+  applyPanelWidth(state.settings.panelWidth);
   if (!state.active.length) {
     for (const id of [VOLUME_INDICATOR_ID, "builtin:sessions", "builtin:liquidity"]) {
       const definition = BUILTIN_INDICATORS.find((item) => item.id === id);

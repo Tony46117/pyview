@@ -309,8 +309,11 @@ function luxStructure(length) {
   return { pivots, events }
 }
 
-function luxOrderBlocks(events, maxBlocks) {
+function luxOrderBlocks(events, maxBlocks, projection) {
   const found = []
+  // Every block projects the same distance from its origin bar, so the boxes
+  // read as one consistent set instead of some long and some stubby.
+  const span = Math.max(4, Math.round(projection || 60))
   const recent = events.slice(-Math.max(6, Math.round(maxBlocks) * 2))
   for (const event of recent) {
     let left = -1
@@ -322,12 +325,13 @@ function luxOrderBlocks(events, maxBlocks) {
     if (left < 0) continue
     const top = candles.high[left]
     const bottom = candles.low[left]
-    let end = candles.close.length - 1
+    let end = left + span
     let mitigated = false
     for (let j = left + 1; j < candles.close.length; j++) {
       const broken = event.type === 'bull' ? candles.close[j] < bottom : candles.close[j] > top
-      if (broken) { end = j; mitigated = true; break }
+      if (broken) { end = Math.min(j, left + span); mitigated = true; break }
     }
+    if (end <= left) end = left + 2
     found.push({ type: event.type, left, top, bottom, end, mitigated })
   }
   return found.slice(-maxBlocks)
@@ -615,6 +619,7 @@ const showStructure = input.bool('Market structure (BOS / CHoCH)', true)
 const showSwingPoints = input.bool('Swing points (HH / HL / LH / LL)', false)
 const showOb = input.bool('Order blocks', true)
 const maxOb = input.number('Max order blocks', 5)
+const obProjection = input.number('Order block projection (bars)', 60)
 const showFvg = input.bool('Fair value gaps', true)
 const maxFvg = input.number('Max FVGs', 20)
 const fvgExtend = input.number('FVG extension (bars)', 20)
@@ -657,7 +662,7 @@ if (showSwingPoints) {
 }
 
 if (showOb) {
-  for (const ob of luxOrderBlocks(structure.events, maxOb)) {
+  for (const ob of luxOrderBlocks(structure.events, maxOb, obProjection)) {
     if (ob.mitigated) continue
     const color = ob.type === 'bull' ? bullCol : bearCol
     box(ob.left, ob.end, ob.top, ob.bottom, {
@@ -753,10 +758,11 @@ ${LUX_HELPERS}
 
 const swingLength = input.number('Swing length', 10)
 const maxBlocks = input.number('Max blocks', 5)
+const projection = input.number('Projection (bars)', 60)
 const showMitigated = input.bool('Show mitigated blocks', false)
 const structure = luxStructure(swingLength)
 
-for (const ob of luxOrderBlocks(structure.events, maxBlocks * 4)) {
+for (const ob of luxOrderBlocks(structure.events, maxBlocks * 4, projection)) {
   if (ob.mitigated && !showMitigated) continue
   const color = ob.type === 'bull' ? '#26a69a' : '#ef5350'
   box(ob.left, ob.end, ob.top, ob.bottom, {

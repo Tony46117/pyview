@@ -4,4 +4,7 @@ __pycache__/
 *.pyc
 server/target/
 data/factory_news.json
+data/pyview.db
+data/pyview.db-wal
+data/pyview.db-shm
 history.json
