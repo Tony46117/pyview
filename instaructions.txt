@@ -1,3 +1,1 @@
-i want a tradingview like application using python yfinance and javscript for rendering and indicator coding
-now you are going to do this using python315 and install any dependecies you might need there
-https://shorturl.at/gXJvI
+
