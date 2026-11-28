@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::{HeaderMap, HeaderName, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get},
     Router,
@@ -46,15 +47,73 @@ fn hop_by_hop(name: &HeaderName) -> bool {
     )
 }
 
+// Anything that lets a client claim an identity or origin is dropped before
+// the request reaches the data service. The browser has no business setting
+// these on a same-origin API, and the Python service never needs credentials.
+fn untrusted_request_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "cookie"
+            | "authorization"
+            | "forwarded"
+            | "x-forwarded-for"
+            | "x-forwarded-host"
+            | "x-forwarded-proto"
+            | "x-real-ip"
+            | "cf-connecting-ip"
+            | "cf-ray"
+            | "true-client-ip"
+            | "origin"
+            | "referer"
+    )
+}
+
 fn forwarded_headers(headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in headers.iter() {
-        if hop_by_hop(name) {
+        if hop_by_hop(name) || untrusted_request_header(name) {
             continue;
         }
         out.append(name.clone(), value.clone());
     }
     out
+}
+
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; base-uri 'none'; \
+object-src 'none'; frame-ancestors 'none'; form-action 'self'; \
+img-src 'self' data: blob:; style-src 'self'; script-src 'self'; \
+connect-src 'self'; font-src 'self'; manifest-src 'self'";
+
+/// Every response, proxied or local, gets the same hardening headers so a
+/// missing header cannot depend on which route answered the request.
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
+    );
+    headers.insert(
+        HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    response
 }
 
 async fn proxy(State(state): State<AppState>, request: Request) -> Response {
@@ -66,7 +125,7 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
         .unwrap_or("/");
     let url = format!("{}{}", state.data_url, path);
 
-    let body = match axum::body::to_bytes(body, 24 * 1024 * 1024).await {
+    let body = match axum::body::to_bytes(body, 2 * 1024 * 1024).await {
         Ok(bytes) => bytes,
         Err(error) => {
             return (
@@ -131,7 +190,6 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
     axum::Json(serde_json::json!({
         "ok": true,
         "service": "pyview-rust-edge",
-        "dataService": state.data_url,
         "dataReady": data,
     }))
 }
@@ -188,6 +246,7 @@ async fn main() {
         .fallback_service(ServeFile::new(index))
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(security_headers))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", public_port))

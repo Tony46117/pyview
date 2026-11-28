@@ -40,6 +40,7 @@ var POSITION_DEFAULTS = {
   qtyPrecision: 2
 };
 var POSITION_BARS = 24;
+var POSITION_TYPES = /* @__PURE__ */ new Set(["longpos", "shortpos"]);
 var clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 var alphaCache = /* @__PURE__ */ new Map();
 function withAlpha(hex, alpha) {
@@ -153,6 +154,7 @@ var Chart = class {
     this.legendHits = [];
     this.onLegendClick = null;
     this.profileCache = /* @__PURE__ */ new WeakMap();
+    this.outcomeCache = /* @__PURE__ */ new WeakMap();
     this.width = 10;
     this.height = 10;
     this.count = 0;
@@ -165,6 +167,7 @@ var Chart = class {
     this.frame = null;
     this.labelCache = /* @__PURE__ */ new Map();
     this.heikin = null;
+    this.barStepCache = null;
     this.onRenderStats = null;
     this.onDrawingsChange = null;
     this.onToolChange = null;
@@ -210,6 +213,7 @@ var Chart = class {
     this.labelCache.clear();
     this.heikin = null;
     this.lastPrice = null;
+    this.barStepCache = null;
     if (preserveView && previous > 0) {
       const added = total - previous;
       this.view = { offset: this.view.offset + Math.max(0, added), count: this.view.count };
@@ -217,6 +221,7 @@ var Chart = class {
       this.autoView();
       this.manualScale = null;
     }
+    this.syncDrawingAnchors();
     this.invalidate();
   }
   setIndicators(results) {
@@ -312,6 +317,7 @@ var Chart = class {
   }
   setDrawings(list) {
     this.drawings = Array.isArray(list) ? list.filter(Boolean) : [];
+    this.syncDrawingAnchors();
     if (this.selectedId && !this.drawings.some((item) => item.id === this.selectedId)) {
       this.selectedId = null;
     }
@@ -1368,7 +1374,7 @@ var Chart = class {
     if (drawing.type === "longpos" || drawing.type === "shortpos") {
       const metrics = this.positionMetrics(drawing);
       if (!metrics) return;
-      const { levels, long, qty, rr, pnl, pnlAt, settings } = metrics;
+      const { levels, long, qty, rr, pnl, pnlAt, settings, outcome } = metrics;
       const entryY = toY(levels.entry);
       const stopY = toY(levels.stop);
       const targetY = toY(levels.target);
@@ -1382,11 +1388,18 @@ var Chart = class {
       const riskBottom = Math.max(entryY, stopY);
       const up = this.options.upColor;
       const down = this.options.downColor;
+      const hitX = outcome ? clamp(geom.xOf(outcome.index), left2, right2) : right2;
+      const liveX = Math.max(left2, hitX);
       ctx.save();
       ctx.fillStyle = withAlpha(up, 0.16);
-      ctx.fillRect(left2, rewardTop, right2 - left2, Math.max(1, rewardBottom - rewardTop));
+      ctx.fillRect(left2, rewardTop, liveX - left2, Math.max(1, rewardBottom - rewardTop));
       ctx.fillStyle = withAlpha(down, 0.16);
-      ctx.fillRect(left2, riskTop, right2 - left2, Math.max(1, riskBottom - riskTop));
+      ctx.fillRect(left2, riskTop, liveX - left2, Math.max(1, riskBottom - riskTop));
+      if (outcome && liveX < right2) {
+        ctx.fillStyle = "rgba(120, 123, 134, 0.07)";
+        ctx.fillRect(liveX, rewardTop, right2 - liveX, Math.max(1, rewardBottom - rewardTop));
+        ctx.fillRect(liveX, riskTop, right2 - liveX, Math.max(1, riskBottom - riskTop));
+      }
       ctx.setLineDash([5, 4]);
       ctx.lineWidth = 1;
       const flat = (y, colour2) => {
@@ -1426,8 +1439,9 @@ var Chart = class {
       const qtyDigits = clamp(Math.round(Number(settings.qtyPrecision) || 0), 0, 6);
       const qtyText = numberFormat(qtyDigits).format(qty);
       const caption = `${long ? "Long" : "Short"} \xB7 Qty ${qtyText} \xB7 1:${rr.toFixed(2)}`;
-      const live = pnl >= 0 ? up : down;
-      const liveText = `${pnl >= 0 ? "+" : "-"}${money(pnl)} (${percentOf(Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry)})`;
+      const settled = outcome ? pnlAt(outcome.price) : null;
+      const live = outcome ? outcome.hit === "target" ? up : down : pnl >= 0 ? up : down;
+      const liveText = outcome ? `${outcome.hit === "target" ? "TP" : "SL"} hit \xB7 ${settled >= 0 ? "+" : "-"}${money(settled)} (${percentOf(outcome.price)})` : `${pnl >= 0 ? "+" : "-"}${money(pnl)} (${percentOf(Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry)})`;
       ctx.textAlign = "left";
       const boxTop = Math.min(rewardTop, riskTop);
       const boxBottom = Math.max(rewardBottom, riskBottom);
@@ -1447,6 +1461,35 @@ var Chart = class {
         ctx.fillRect(tagX, captionY + dy - 9, width, 15);
         ctx.fillStyle = colour2;
         ctx.fillText(shown, tagX + 6, captionY + dy);
+      }
+      if (outcome) {
+        const hitY = toY(outcome.price);
+        const colour2 = outcome.hit === "target" ? up : down;
+        ctx.strokeStyle = colour2;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(Math.round(hitX) + 0.5, boxTop);
+        ctx.lineTo(Math.round(hitX) + 0.5, boxBottom);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(hitX, hitY, 3.6, 0, Math.PI * 2);
+        ctx.fillStyle = colour2;
+        ctx.fill();
+        const badge = outcome.hit === "target" ? "TP" : "SL";
+        ctx.font = "9px ui-sans-serif, system-ui, -apple-system, sans-serif";
+        const badgeWidth = ctx.measureText(badge).width + 8;
+        const badgeX = clamp(hitX + 6, geom.layout.plotLeft + 2, geom.layout.plotRight - badgeWidth - 2);
+        ctx.fillStyle = "rgba(19, 23, 34, 0.92)";
+        ctx.fillRect(badgeX, hitY - 7, badgeWidth, 14);
+        ctx.font = "9px ui-sans-serif, system-ui, -apple-system, sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = colour2;
+        ctx.fillText(badge, badgeX + 4, hitY);
+        ctx.font = "10px ui-sans-serif, system-ui, -apple-system, sans-serif";
+        ctx.fillStyle = this.ui.strong;
       }
       if (selected) {
         const gripTop = boxTop + 24;
@@ -1635,10 +1678,105 @@ var Chart = class {
     const geom = this.geom;
     if (!geom) return null;
     const index = geom.offset + (x - geom.layout.plotLeft) / geom.layout.usableWidth * geom.count - 0.5;
+    const clamped = clamp(index, -20, this.count + 20);
     return {
-      index: clamp(index, -20, this.count + 20),
+      index: clamped,
+      // The timestamp is the durable anchor: `index` is only a cache of it for
+      // the data set that is currently loaded.
+      time: this.timeAt(clamped),
       price: geom.toPrice(y)
     };
+  }
+  /* ---------------------------------------------- time-anchored drawings */
+  /** Median spacing between bars, used to place anchors outside the data. */
+  barStepMs() {
+    if (this.barStepCache) return this.barStepCache;
+    const diffs = [];
+    const from = Math.max(1, this.count - 60);
+    for (let i = from; i < this.count; i++) {
+      const diff = this.times[i] - this.times[i - 1];
+      if (diff > 0) diffs.push(diff);
+    }
+    diffs.sort((a, b) => a - b);
+    this.barStepCache = diffs.length ? diffs[Math.floor(diffs.length / 2)] : 6e4;
+    return this.barStepCache;
+  }
+  /**
+   * Fractional bar index for a timestamp. A time inside the loaded range lands
+   * between the two surrounding bars; a time before the first bar (or after the
+   * last) extrapolates so the object stays off-screen instead of piling up on
+   * the edge of a shorter timeframe.
+   */
+  indexForTime(time) {
+    if (!this.count || !Number.isFinite(time)) return null;
+    const step = this.barStepMs();
+    const first = this.times[0];
+    const last2 = this.times[this.count - 1];
+    if (time < first) return (time - first) / step;
+    if (time > last2) return this.count - 1 + (time - last2) / step;
+    let lo = 0;
+    let hi = this.count - 1;
+    let index = 0;
+    while (lo <= hi) {
+      const mid = lo + hi >> 1;
+      if (this.times[mid] <= time) {
+        index = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const next = Math.min(this.count - 1, index + 1);
+    const span = this.times[next] - this.times[index];
+    return index + (span > 0 ? clamp((time - this.times[index]) / span, 0, 1) : 0);
+  }
+  /** Timestamp of a bar index, extrapolated when the index is off the data. */
+  timeAt(index) {
+    if (!this.count || !Number.isFinite(index)) return null;
+    const step = this.barStepMs();
+    if (index <= 0) return this.times[0] + index * step;
+    if (index >= this.count - 1) {
+      return this.times[this.count - 1] + (index - (this.count - 1)) * step;
+    }
+    const base = Math.floor(index);
+    const frac = index - base;
+    return this.times[base] + (this.times[base + 1] - this.times[base]) * frac;
+  }
+  /**
+   * Re-attach every drawing to the bars it was created on. Positions and
+   * drawings are stored with a timestamp per anchor, so loading a new range,
+   * switching timeframe or streaming fresh candles can never push a position
+   * onto a different candle.
+   */
+  syncDrawingAnchors() {
+    if (!this.count) return;
+    for (const drawing of this.drawings) {
+      if (!drawing || !drawing.p1) continue;
+      for (const point of [drawing.p1, drawing.p2]) {
+        if (!point || typeof point !== "object") continue;
+        if (Number.isFinite(point.time)) {
+          const index = this.indexForTime(point.time);
+          if (index !== null) point.index = index;
+        } else if (Number.isFinite(point.index) && point.index >= 0 && point.index < this.count) {
+          point.time = this.times[Math.round(point.index)];
+        }
+      }
+      if (!POSITION_TYPES.has(drawing.type)) continue;
+      const levels = this.positionLevels(drawing);
+      if (!levels) continue;
+      if (!drawing.p2) {
+        drawing.p2 = {
+          index: drawing.p1.index + POSITION_BARS,
+          time: this.timeAt(drawing.p1.index + POSITION_BARS),
+          price: levels.stop
+        };
+      } else if (!Number.isFinite(drawing.p2.time)) {
+        drawing.p2.time = this.timeAt(
+          Number.isFinite(drawing.p2.index) ? drawing.p2.index : drawing.p1.index + POSITION_BARS
+        );
+      }
+      if (!(drawing.p2.index > drawing.p1.index)) drawing.p2.index = drawing.p1.index + 1;
+    }
   }
   hitTestDrawing(x, y) {
     const geom = this.geom;
@@ -1698,7 +1836,7 @@ var Chart = class {
       const start = drawing.p1.index;
       const viewEnd = geom ? geom.offset + geom.count - 1 : start + POSITION_BARS;
       const end = clamp(Math.min(start + POSITION_BARS, viewEnd - 1), start + 2, start + POSITION_BARS);
-      drawing.p2 = { index: end, price: stop };
+      drawing.p2 = { index: end, time: this.timeAt(end), price: stop };
       drawing.settings = { ...POSITION_DEFAULTS, ...drawing.settings || {} };
     }
     this.drawings.push(drawing);
@@ -1731,7 +1869,7 @@ var Chart = class {
   positionBounds(drawing, geom) {
     const startIndex = drawing.p1.index;
     const rawEnd = drawing.p2 && Number.isFinite(drawing.p2.index) ? drawing.p2.index : startIndex + POSITION_BARS;
-    const endIndex = rawEnd > startIndex ? rawEnd : startIndex + POSITION_BARS;
+    const endIndex = rawEnd > startIndex ? rawEnd : startIndex + 1;
     return {
       startIndex,
       endIndex,
@@ -1741,6 +1879,48 @@ var Chart = class {
   }
   positionSettings(drawing) {
     return { ...POSITION_DEFAULTS, ...drawing?.settings || {} };
+  }
+  /**
+   * First bar inside the trade's span where price reached the target or the
+   * stop, the way the TradingView position tool reports a result. If one bar
+   * touches both levels the stop is assumed to have filled first, because the
+   * intra-bar order is unknowable and the conservative reading is safer.
+   */
+  positionOutcome(drawing, levels = this.positionLevels(drawing)) {
+    if (!levels || !this.count) return null;
+    const startIndex = Number.isFinite(drawing.p1?.index) ? drawing.p1.index : 0;
+    const endIndex = Number.isFinite(drawing.p2?.index) ? drawing.p2.index : startIndex + POSITION_BARS;
+    const from = Math.max(0, Math.floor(startIndex) + 1);
+    const to = Math.min(this.count - 1, Math.floor(endIndex));
+    if (to < from) return null;
+    const long = drawing.type === "longpos";
+    const key = `${from}|${to}|${this.count}|${levels.entry}|${levels.stop}|${levels.target}|${this.high[to]}|${this.low[to]}`;
+    const cached = this.outcomeCache.get(drawing);
+    if (cached && cached.key === key) return cached.outcome;
+    let outcome = null;
+    for (let i = from; i <= to; i++) {
+      if (long) {
+        if (this.low[i] <= levels.stop) {
+          outcome = { hit: "stop", index: i, price: levels.stop };
+          break;
+        }
+        if (this.high[i] >= levels.target) {
+          outcome = { hit: "target", index: i, price: levels.target };
+          break;
+        }
+      } else {
+        if (this.high[i] >= levels.stop) {
+          outcome = { hit: "stop", index: i, price: levels.stop };
+          break;
+        }
+        if (this.low[i] <= levels.target) {
+          outcome = { hit: "target", index: i, price: levels.target };
+          break;
+        }
+      }
+    }
+    this.outcomeCache.set(drawing, { key, outcome });
+    return outcome;
   }
   positionMetrics(drawing) {
     const levels = this.positionLevels(drawing);
@@ -1754,7 +1934,8 @@ var Chart = class {
     const pnlAt = (price) => (long ? price - levels.entry : levels.entry - price) * qty;
     const rr = risk > 0 ? Math.abs(levels.target - levels.entry) / risk : 0;
     const mark = Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry;
-    return { levels, settings, long, qty, rr, pnlAt, pnl: pnlAt(mark), riskMoney };
+    const outcome = this.positionOutcome(drawing, levels);
+    return { levels, settings, long, qty, rr, pnlAt, pnl: pnlAt(mark), riskMoney, outcome };
   }
   getDrawing(id) {
     return this.drawings.find((item) => item.id === id) || null;
@@ -1781,7 +1962,14 @@ var Chart = class {
       }
       drawing.levels = next;
       drawing.p1 = { ...drawing.p1, price: next.entry };
-      drawing.p2 = { ...drawing.p2 || drawing.p1, price: next.stop };
+      drawing.p2 = {
+        ...drawing.p2 || drawing.p1,
+        price: next.stop
+      };
+      if (!Number.isFinite(drawing.p2.time)) {
+        const fallback = Number.isFinite(drawing.p1.index) ? drawing.p1.index + POSITION_BARS : 0;
+        drawing.p2.time = this.timeAt(fallback);
+      }
     }
     this.emitDrawings();
     this.invalidate();
@@ -1847,8 +2035,8 @@ var Chart = class {
       }
       start = clamp(start, 0, this.count - 1);
       end2 = clamp(end2, start + minBars2, this.count - 1);
-      drawing.p1 = { ...drawing.p1, index: start };
-      drawing.p2 = { ...drawing.p2 || drawing.p1, index: end2 };
+      drawing.p1 = { ...drawing.p1, index: start, time: this.timeAt(start) };
+      drawing.p2 = { ...drawing.p2 || drawing.p1, index: end2, time: this.timeAt(end2) };
       this.invalidate();
       return;
     }
@@ -1894,8 +2082,8 @@ var Chart = class {
     const index = clamp(startIndex, -20, this.count + 60);
     const end = clamp(endIndex, index + minBars, this.count + 120);
     drawing.levels = next;
-    drawing.p1 = { ...drawing.p1, index, price: next.entry };
-    drawing.p2 = { ...drawing.p2 || drawing.p1, index: end, price: next.stop };
+    drawing.p1 = { ...drawing.p1, index, time: this.timeAt(index), price: next.entry };
+    drawing.p2 = { ...drawing.p2 || drawing.p1, index: end, time: this.timeAt(end), price: next.stop };
     this.invalidate();
   }
   /* --------------------------------------------------------------- overlay */
@@ -4762,6 +4950,139 @@ for (const item of found.slice(-limit)) {
   }
 ];
 
+// src/instruments.ts
+var CATALOG = [
+  ["XAUUSD", "Gold / U.S. Dollar", "FX", "Commodity"],
+  ["EURUSD", "Euro / U.S. Dollar", "FX", "Currency"],
+  ["GBPUSD", "British Pound / U.S. Dollar", "FX", "Currency"],
+  ["USDJPY", "U.S. Dollar / Japanese Yen", "FX", "Currency"],
+  ["AUDUSD", "Australian Dollar / U.S. Dollar", "FX", "Currency"],
+  ["USDCAD", "U.S. Dollar / Canadian Dollar", "FX", "Currency"],
+  ["USDCHF", "U.S. Dollar / Swiss Franc", "FX", "Currency"],
+  ["NZDUSD", "New Zealand Dollar / U.S. Dollar", "FX", "Currency"],
+  ["AUDCAD", "Australian Dollar / Canadian Dollar", "FX", "Currency"],
+  ["AUDCHF", "Australian Dollar / Swiss Franc", "FX", "Currency"],
+  ["AUDJPY", "Australian Dollar / Japanese Yen", "FX", "Currency"],
+  ["AUDNZD", "Australian Dollar / New Zealand Dollar", "FX", "Currency"],
+  ["CADCHF", "Canadian Dollar / Swiss Franc", "FX", "Currency"],
+  ["CADJPY", "Canadian Dollar / Japanese Yen", "FX", "Currency"],
+  ["CHFJPY", "Swiss Franc / Japanese Yen", "FX", "Currency"],
+  ["EURAUD", "Euro / Australian Dollar", "FX", "Currency"],
+  ["EURCAD", "Euro / Canadian Dollar", "FX", "Currency"],
+  ["EURCHF", "Euro / Swiss Franc", "FX", "Currency"],
+  ["EURGBP", "Euro / British Pound", "FX", "Currency"],
+  ["EURNZD", "Euro / New Zealand Dollar", "FX", "Currency"],
+  ["GBPAUD", "British Pound / Australian Dollar", "FX", "Currency"],
+  ["GBPCAD", "British Pound / Canadian Dollar", "FX", "Currency"],
+  ["GBPCHF", "British Pound / Swiss Franc", "FX", "Currency"],
+  ["GBPNZD", "British Pound / New Zealand Dollar", "FX", "Currency"],
+  ["NZDCAD", "New Zealand Dollar / Canadian Dollar", "FX", "Currency"],
+  ["NZDCHF", "New Zealand Dollar / Swiss Franc", "FX", "Currency"],
+  ["NZDJPY", "New Zealand Dollar / Japanese Yen", "FX", "Currency"],
+  ["USDSGD", "U.S. Dollar / Singapore Dollar", "FX", "Currency"],
+  ["USDZAR", "U.S. Dollar / South African Rand", "FX", "Currency"],
+  ["USDMXN", "U.S. Dollar / Mexican Peso", "FX", "Currency"],
+  ["XAGUSD", "Silver / U.S. Dollar", "FX", "Commodity"],
+  ["WTI", "WTI Crude Oil", "NYM", "Commodity"],
+  ["UKOIL", "Brent Crude Oil", "ICE", "Commodity"],
+  ["NGAS", "Natural Gas", "NYM", "Commodity"],
+  ["COPPER", "Copper", "COMEX", "Commodity"],
+  ["XAUUSD247", "Gold 24/7", "OTC", "Commodity"],
+  ["BTC-USD", "Bitcoin USD", "CCC", "Cryptocurrency"],
+  ["ETH-USD", "Ethereum USD", "CCC", "Cryptocurrency"],
+  ["SPX", "S&P 500", "SNP", "Index"],
+  ["NAS100", "Nasdaq 100", "NASDAQ", "Index"],
+  ["US30", "Dow Jones 30", "DJI", "Index"],
+  ["GER40", "DAX 40", "XETRA", "Index"],
+  ["UK100", "FTSE 100", "LSE", "Index"],
+  ["JP225", "Nikkei 225", "TSE", "Index"],
+  ["AUS200", "Australia 200", "ASX", "Index"],
+  ["HK50", "Hong Kong 50", "HKEX", "Index"],
+  ["FRA40", "France 40", "EURONEXT", "Index"],
+  ["ESTX50", "Euro Stoxx 50", "EUREX", "Index"],
+  ["US2000", "Russell 2000", "NYSE", "Index"],
+  ["VIX", "CBOE Volatility Index", "CBOE", "Index"],
+  ["SOL-USD", "Solana USD", "CCC", "Cryptocurrency"],
+  ["XRP-USD", "XRP USD", "CCC", "Cryptocurrency"],
+  ["ADA-USD", "Cardano USD", "CCC", "Cryptocurrency"],
+  ["DOGE-USD", "Dogecoin USD", "CCC", "Cryptocurrency"],
+  ["LTC-USD", "Litecoin USD", "CCC", "Cryptocurrency"],
+  ["BCH-USD", "Bitcoin Cash USD", "CCC", "Cryptocurrency"],
+  ["LINK-USD", "Chainlink USD", "CCC", "Cryptocurrency"],
+  ["DOT-USD", "Polkadot USD", "CCC", "Cryptocurrency"],
+  ["AVAX-USD", "Avalanche USD", "CCC", "Cryptocurrency"],
+  ["XLM-USD", "Stellar USD", "CCC", "Cryptocurrency"],
+  ["TRX-USD", "TRON USD", "CCC", "Cryptocurrency"],
+  ["SHIB-USD", "Shiba Inu USD", "CCC", "Cryptocurrency"],
+  ["ATOM-USD", "Cosmos USD", "CCC", "Cryptocurrency"],
+  ["AAPL", "Apple Inc.", "NASDAQ", "Equity"],
+  ["NVDA", "NVIDIA Corporation", "NASDAQ", "Equity"],
+  ["TSLA", "Tesla, Inc.", "NASDAQ", "Equity"]
+];
+var INSTRUMENTS = CATALOG.map(([symbol, name, exchange, type]) => ({
+  symbol,
+  name,
+  exchange,
+  type
+}));
+var BY_SYMBOL = new Map(INSTRUMENTS.map((item) => [item.symbol, item]));
+var POPULAR = [
+  "XAUUSD",
+  "XAUUSD247",
+  "EURUSD",
+  "GBPUSD",
+  "USDJPY",
+  "BTC-USD",
+  "SPX",
+  "AAPL",
+  "NVDA"
+];
+var POPULAR_INSTRUMENTS = POPULAR.map(
+  (symbol) => BY_SYMBOL.get(symbol)
+).filter(Boolean);
+var ALIASES = {
+  btcusd: "BTC-USD",
+  btc: "BTC-USD",
+  ethusd: "ETH-USD",
+  eth: "ETH-USD",
+  gold247: "XAUUSD247",
+  gold: "XAUUSD",
+  silver: "XAGUSD",
+  nasdaq: "NAS100",
+  dax: "GER40",
+  dow: "US30",
+  sp500: "SPX",
+  sandp: "SPX"
+};
+function lookupInstrument(symbol) {
+  if (!symbol) return null;
+  return BY_SYMBOL.get(String(symbol).toUpperCase()) || null;
+}
+function searchInstruments(query) {
+  const needle = String(query || "").trim().toLowerCase();
+  if (!needle) return POPULAR_INSTRUMENTS.map((item) => ({ ...item }));
+  const scored = [];
+  INSTRUMENTS.forEach((item, order) => {
+    const symbol = item.symbol.toLowerCase();
+    const name = item.name.toLowerCase();
+    let score = 0;
+    if (symbol === needle) score = 0;
+    else if (symbol.startsWith(needle)) score = 1;
+    else if (name.startsWith(needle)) score = 2;
+    else if (symbol.includes(needle)) score = 3;
+    else if (name.includes(needle)) score = 4;
+    else return;
+    scored.push({ item, score, order });
+  });
+  const alias = ALIASES[needle];
+  if (alias && !scored.some((entry) => entry.item.symbol === alias)) {
+    const item = BY_SYMBOL.get(alias);
+    if (item) scored.push({ item, score: 0, order: -1 });
+  }
+  scored.sort((a, b) => a.score - b.score || a.order - b.order);
+  return scored.slice(0, 12).map((entry) => ({ ...entry.item }));
+}
+
 // src/factory.ts
 var CURRENCIES = ["USD", "CAD", "EUR", "GBP", "CHF", "JPY", "CNY", "AUD", "NZD"];
 var CURRENCY_COLORS = {
@@ -5251,7 +5572,57 @@ var CHART_TYPE_LABELS = {
 };
 var HISTORY_CACHE_LIMIT = 40;
 var OVERVIEW_CACHE_TTL = 3e5;
+var MAX_DRAWINGS_PER_BUCKET = 400;
+var MAX_DRAWING_BUCKETS = 120;
+var DRAWING_TYPES = /* @__PURE__ */ new Set([
+  "trendline",
+  "hline",
+  "rect",
+  "fib",
+  "measure",
+  "longpos",
+  "shortpos",
+  "frvp"
+]);
+var POSITION_DRAWING_TYPES = /* @__PURE__ */ new Set(["longpos", "shortpos"]);
+var DRAWING_KEY_RE = /^[A-Za-z0-9.^=\-]{1,24}\|[A-Za-z0-9*]{1,6}$/;
 var RANGE_PREFERENCE = ["6mo", "1mo", "3mo", "1y", "5d", "1d", "2y", "5y", "ytd", "max"];
+var RANGE_LABELS = {
+  "1d": "1D",
+  "5d": "5D",
+  "1mo": "1M",
+  "3mo": "3M",
+  "6mo": "6M",
+  ytd: "YTD",
+  "1y": "1Y",
+  "2y": "2Y",
+  "5y": "5Y",
+  max: "All"
+};
+var FALLBACK_INTERVALS = [
+  { id: "1m", label: "1m", ranges: ["1d", "5d"] },
+  { id: "5m", label: "5m", ranges: ["1d", "5d", "1mo", "3mo"] },
+  { id: "15m", label: "15m", ranges: ["1d", "5d", "1mo", "3mo"] },
+  { id: "30m", label: "30m", ranges: ["1d", "5d", "1mo", "3mo"] },
+  { id: "1h", label: "1h", ranges: ["1d", "5d", "1mo", "3mo"] },
+  { id: "1d", label: "1D", ranges: ["1d", "5d", "1mo", "3mo", "6mo", "ytd", "1y", "2y", "5y", "max"] },
+  { id: "1wk", label: "1W", ranges: ["3mo", "6mo", "ytd", "1y", "2y", "5y", "max"] },
+  { id: "1mo", label: "1M", ranges: ["1y", "2y", "5y", "max"] }
+];
+var OFFLINE_META_MESSAGE = "Data service unreachable \u2014 the built-in symbol list still works.";
+function fallbackMeta() {
+  return {
+    defaultSymbol: DEFAULT_SYMBOL,
+    defaultInterval: "1d",
+    defaultRange: "6mo",
+    intervals: FALLBACK_INTERVALS.map((spec) => ({
+      id: spec.id,
+      label: spec.label,
+      ranges: spec.ranges.map((id) => ({ id, label: RANGE_LABELS[id] || id }))
+    })),
+    popular: POPULAR_INSTRUMENTS
+  };
+}
 var SYMBOL_RE = /^[A-Za-z0-9.^=\-]{1,24}$/;
 var INTRADAY = /* @__PURE__ */ new Set(["1m", "5m", "15m", "30m", "1h"]);
 var MAX_DATA_ROWS = 150;
@@ -5328,6 +5699,10 @@ var state = {
   searchResults: [],
   searchIndex: -1,
   searchTimer: null,
+  searchToken: 0,
+  metaOffline: false,
+  metaRetry: null,
+  chartDrawingKey: null,
   editingId: null,
   // Legacy workspaces stored volume as a chart setting; it is migrated into
   // the indicator list the first time such a workspace is loaded.
@@ -5385,8 +5760,41 @@ function intervalLabel() {
 function rangeLabel() {
   return state.meta?.intervals.find((item) => item.id === state.interval)?.ranges.find((item) => item.id === state.range)?.label || state.range;
 }
+var isPositionDrawing = (drawing) => Boolean(drawing) && POSITION_DRAWING_TYPES.has(drawing.type);
 function drawingKey() {
   return `${state.symbol}|${state.interval}`;
+}
+function sharedDrawingKey() {
+  return `${state.symbol}|*`;
+}
+function drawingBucket(key) {
+  const bucket = state.drawings[key];
+  return Array.isArray(bucket) ? bucket : [];
+}
+function drawingsForCurrent() {
+  const shared = drawingBucket(sharedDrawingKey());
+  const local = drawingBucket(drawingKey());
+  const ids = new Set(shared.map((drawing) => drawing.id));
+  return [...shared, ...local.filter((drawing) => !ids.has(drawing.id))];
+}
+function syncChartDrawings() {
+  chart.setDrawings(drawingsForCurrent());
+}
+function adoptSharedPositions() {
+  const localKey = drawingKey();
+  const local = drawingBucket(localKey);
+  if (!local.some(isPositionDrawing)) return;
+  const positions = local.filter(isPositionDrawing).filter((drawing) => Number.isFinite(drawing.p1?.time));
+  if (!positions.length) return;
+  const sharedKey = sharedDrawingKey();
+  const shared = drawingBucket(sharedKey);
+  const ids = new Set(shared.map((drawing) => drawing.id));
+  state.drawings[sharedKey] = [...positions.filter((drawing) => !ids.has(drawing.id)), ...shared];
+  const rest = local.filter((drawing) => !positions.includes(drawing));
+  if (rest.length) state.drawings[localKey] = rest;
+  else delete state.drawings[localKey];
+  syncChartDrawings();
+  saveDrawings();
 }
 var statusPaintedAt = 0;
 function renderStatus(force = false) {
@@ -5416,16 +5824,25 @@ function setLoading(loading) {
   if (loading) showMessage("Loading chart\u2026");
   else if ($("chart-message").textContent === "Loading chart\u2026") hideMessage();
 }
-async function fetchJSON(url) {
-  const response = await fetch(url);
-  let payload = null;
+async function fetchJSON(url, { timeout = 2e4 } = {}) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeout) : null;
   try {
-    payload = await response.json();
-  } catch {
-    payload = null;
+    const response = await fetch(url, controller ? { signal: controller.signal } : void 0);
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (!response.ok) throw new Error(payload?.error || `Request failed (${response.status})`);
+    return payload;
+  } catch (error) {
+    if (error && error.name === "AbortError") throw new Error("Request timed out");
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  if (!response.ok) throw new Error(payload?.error || `Request failed (${response.status})`);
-  return payload;
 }
 function downloadBlob(content, filename, type) {
   const blob = new Blob([content], { type });
@@ -5450,6 +5867,80 @@ var isHexColor = (value) => typeof value === "string" && /^#[0-9a-f]{6}$/i.test(
 function readLocalSnapshot() {
   const snapshot = parseStored(SNAPSHOT_KEY);
   return snapshot && typeof snapshot === "object" ? snapshot : null;
+}
+var finiteOrNull = (value) => {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+};
+function sanitizePoint(point) {
+  if (!point || typeof point !== "object") return null;
+  const index = finiteOrNull(point.index);
+  const price = finiteOrNull(point.price);
+  if (index === null || price === null) return null;
+  if (Math.abs(index) > 1e6 || Math.abs(price) > 1e12) return null;
+  const time = finiteOrNull(point.time);
+  const clean = { index, price };
+  if (time !== null && Math.abs(time) < 1e15) clean.time = time;
+  return clean;
+}
+function sanitizeDrawing(drawing) {
+  if (!drawing || typeof drawing !== "object") return null;
+  if (!DRAWING_TYPES.has(drawing.type)) return null;
+  const p1 = sanitizePoint(drawing.p1);
+  if (!p1) return null;
+  const p2 = drawing.p2 ? sanitizePoint(drawing.p2) : null;
+  const id = typeof drawing.id === "string" && drawing.id.length <= 80 ? drawing.id : `drawing-${uid()}`;
+  const clean = { id, type: drawing.type, p1 };
+  if (p2) clean.p2 = p2;
+  if (drawing.levels && typeof drawing.levels === "object") {
+    const entry = finiteOrNull(drawing.levels.entry);
+    const stop = finiteOrNull(drawing.levels.stop);
+    const target = finiteOrNull(drawing.levels.target);
+    if (entry !== null && stop !== null && target !== null) {
+      clean.levels = { entry, stop, target };
+    }
+  }
+  if (drawing.settings && typeof drawing.settings === "object") {
+    const settings = {};
+    for (const key of [
+      "accountSize",
+      "riskPercent",
+      "lotSize",
+      "leverage",
+      "qtyPrecision",
+      "rows",
+      "valueArea"
+    ]) {
+      const value = finiteOrNull(drawing.settings[key]);
+      if (value !== null) settings[key] = value;
+    }
+    if (typeof drawing.settings.showLevels === "boolean") {
+      settings.showLevels = drawing.settings.showLevels;
+    }
+    if (Object.keys(settings).length) clean.settings = settings;
+  }
+  return clean;
+}
+function sanitizeDrawings(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  let buckets = 0;
+  for (const [key, list] of Object.entries(raw)) {
+    if (!DRAWING_KEY_RE.test(key) || !Array.isArray(list)) continue;
+    buckets += 1;
+    if (buckets > MAX_DRAWING_BUCKETS) break;
+    const clean = [];
+    const ids = /* @__PURE__ */ new Set();
+    for (const drawing of list) {
+      if (clean.length >= MAX_DRAWINGS_PER_BUCKET) break;
+      const item = sanitizeDrawing(drawing);
+      if (!item || ids.has(item.id)) continue;
+      ids.add(item.id);
+      clean.push(item);
+    }
+    if (clean.length) out[key] = clean;
+  }
+  return out;
 }
 function applySnapshot(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return false;
@@ -5555,7 +6046,7 @@ function applySnapshot(snapshot) {
     state.customs = snapshot.customs.filter((item) => item && item.id && typeof item.code === "string");
   }
   if (snapshot.drawings && typeof snapshot.drawings === "object" && !Array.isArray(snapshot.drawings)) {
-    state.drawings = snapshot.drawings;
+    state.drawings = sanitizeDrawings(snapshot.drawings);
   }
   return true;
 }
@@ -5625,6 +6116,8 @@ function applyHistory(data, { preserveView = false, fromCache = false } = {}) {
   state.livePrevClose = null;
   state.spot = null;
   state.liveBarTime = data.candles.length ? data.candles[data.candles.length - 1][0] : null;
+  const setKey = `${state.symbol}|${state.interval}`;
+  if (state.chartDrawingKey !== setKey) chart.setDrawings([]);
   chart.setData(
     data.candles,
     {
@@ -5636,7 +6129,9 @@ function applyHistory(data, { preserveView = false, fromCache = false } = {}) {
     },
     { preserveView }
   );
-  chart.setDrawings(state.drawings[drawingKey()] || []);
+  state.chartDrawingKey = setKey;
+  chart.setDrawings(drawingsForCurrent());
+  adoptSharedPositions();
   recomputeIndicators();
   renderQuote();
   renderSummary();
@@ -5858,11 +6353,11 @@ function renderDetails() {
   if (summary) {
     const bias = summary.bias || "neutral";
     $("detail-technicals").innerHTML = `
-      <div style="font-size:10px;color:#787b86">${summary.buys} buy \xB7 ${summary.sells} sell \xB7 ${summary.neutrals} neutral</div>
+      <div class="tv-signal-note">${summary.buys} buy \xB7 ${summary.sells} sell \xB7 ${summary.neutrals} neutral</div>
       <span class="tv-tech-chip ${bias}">${escapeHtml2(summary.label)}</span>
       <button class="tv-tech-link" type="button" data-tech-tab="summary">More</button>`;
   } else {
-    $("detail-technicals").innerHTML = '<span style="color:#787b86;font-size:10.5px">Load data to run technicals.</span>';
+    $("detail-technicals").innerHTML = '<span class="tv-tech-empty">Load data to run technicals.</span>';
   }
 }
 function updateClock() {
@@ -6001,7 +6496,7 @@ function applyReplayFrame() {
     },
     { preserveView: false }
   );
-  chart.setDrawings(state.drawings[drawingKey()] || []);
+  chart.setDrawings(drawingsForCurrent());
   recomputeIndicators();
   renderQuote();
   renderSummary();
@@ -6047,7 +6542,7 @@ function endReplay(restore = true) {
     },
     { preserveView: false }
   );
-  chart.setDrawings(state.drawings[drawingKey()] || []);
+  chart.setDrawings(drawingsForCurrent());
   recomputeIndicators();
   renderQuote();
   renderSummary();
@@ -6089,27 +6584,26 @@ function updateHistoryButtons() {
   $("undo-btn").disabled = !state.undoStack.length;
   $("redo-btn").disabled = !state.redoStack.length;
 }
+function restoreDrawingBucket(key, list) {
+  state.applyingHistory = true;
+  if (Array.isArray(list) && list.length) state.drawings[key] = list;
+  else delete state.drawings[key];
+  state.applyingHistory = false;
+  if (key === drawingKey() || key === sharedDrawingKey()) syncChartDrawings();
+  saveDrawings();
+  updateHistoryButtons();
+}
 function undoDrawing() {
   const entry = state.undoStack.pop();
   if (!entry) return;
   state.redoStack.push({ key: entry.key, list: state.drawings[entry.key] || [] });
-  state.applyingHistory = true;
-  state.drawings[entry.key] = entry.list;
-  if (entry.key === drawingKey()) chart.setDrawings(entry.list);
-  state.applyingHistory = false;
-  saveDrawings();
-  updateHistoryButtons();
+  restoreDrawingBucket(entry.key, entry.list);
 }
 function redoDrawing() {
   const entry = state.redoStack.pop();
   if (!entry) return;
   state.undoStack.push({ key: entry.key, list: state.drawings[entry.key] || [] });
-  state.applyingHistory = true;
-  state.drawings[entry.key] = entry.list;
-  if (entry.key === drawingKey()) chart.setDrawings(entry.list);
-  state.applyingHistory = false;
-  saveDrawings();
-  updateHistoryButtons();
+  restoreDrawingBucket(entry.key, entry.list);
 }
 function renderIntervals() {
   const container = $("interval-buttons");
@@ -6878,20 +7372,31 @@ function pickEnterResult() {
   return exact || state.searchResults[0];
 }
 function showPopular() {
-  state.searchResults = (state.meta?.popular || []).map((item) => ({ ...item, type: item.type || "" }));
+  state.searchToken += 1;
+  state.searchResults = POPULAR_INSTRUMENTS.map((item) => ({ ...item }));
   state.searchIndex = -1;
   renderSearchResults(state.searchResults, "Popular symbols");
 }
 async function runSearch(query) {
+  const local = searchInstruments(query);
+  const token = ++state.searchToken;
+  state.searchResults = local;
+  state.searchIndex = -1;
+  renderSearchResults(local, `No matches for \u201C${query}\u201D`);
   try {
     const payload = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}`);
-    if ($("symbol-input").value.trim() !== query) return;
-    state.searchResults = payload.results || [];
+    if (token !== state.searchToken || $("symbol-input").value.trim() !== query) return;
+    const merged = [...local];
+    const seen = new Set(local.map((item) => item.symbol));
+    for (const result of payload.results || []) {
+      if (!result || !result.symbol || seen.has(String(result.symbol).toUpperCase())) continue;
+      seen.add(String(result.symbol).toUpperCase());
+      merged.push(result);
+    }
+    state.searchResults = merged;
     state.searchIndex = -1;
-    renderSearchResults(state.searchResults, `No matches for \u201C${query}\u201D`);
+    renderSearchResults(merged, `No matches for \u201C${query}\u201D`);
   } catch {
-    state.searchResults = [];
-    renderSearchResults([], "Search unavailable");
   }
 }
 function renderSearchResults(results, emptyText) {
@@ -6971,8 +7476,14 @@ function submitTypedSymbol() {
   chooseSymbol({ symbol: typed, name: typed });
 }
 function chooseSymbol(result) {
+  if (!result || !result.symbol) return;
+  const symbol = String(result.symbol).toUpperCase();
+  if (!SYMBOL_RE.test(symbol)) {
+    showMessage("Enter a valid ticker symbol, e.g. AAPL, BTC-USD or ^GSPC.", true);
+    return;
+  }
   if (state.replay) endReplay(false);
-  state.symbol = String(result.symbol).toUpperCase();
+  state.symbol = symbol;
   state.name = result.name || state.symbol;
   state.instrument = {
     symbol: state.symbol,
@@ -7238,11 +7749,7 @@ function renderWatchlist() {
     }
     item.append(main, price, change2, remove);
     item.addEventListener("click", () => {
-      const result = state.meta?.popular.find((entry) => entry.symbol === symbol) || {
-        symbol,
-        name: symbol
-      };
-      chooseSymbol(result);
+      chooseSymbol(lookupInstrument(symbol) || { symbol, name: symbol });
     });
     list.appendChild(item);
   }
@@ -7755,14 +8262,25 @@ function setupChartCallbacks() {
     renderStatus();
   };
   chart.onDrawingsChange = (drawings) => {
-    const key = drawingKey();
-    const previous = state.drawings[key] || [];
-    if (!state.applyingHistory && JSON.stringify(previous) !== JSON.stringify(drawings)) {
-      state.undoStack.push({ key, list: previous });
+    const list = Array.isArray(drawings) ? drawings : [];
+    const positions = list.filter(isPositionDrawing);
+    const locals = list.filter((drawing) => drawing && !isPositionDrawing(drawing));
+    const sharedKey = sharedDrawingKey();
+    const localKey = drawingKey();
+    const previousShared = drawingBucket(sharedKey);
+    const previousLocal = drawingBucket(localKey);
+    const sharedChanged = JSON.stringify(previousShared) !== JSON.stringify(positions);
+    const localChanged = JSON.stringify(previousLocal) !== JSON.stringify(locals);
+    if (!state.applyingHistory && (sharedChanged || localChanged)) {
+      const entry = sharedChanged ? { key: sharedKey, list: previousShared } : { key: localKey, list: previousLocal };
+      state.undoStack.push(entry);
       if (state.undoStack.length > 40) state.undoStack.shift();
       state.redoStack = [];
     }
-    state.drawings[key] = drawings;
+    if (positions.length) state.drawings[sharedKey] = positions;
+    else delete state.drawings[sharedKey];
+    if (locals.length) state.drawings[localKey] = locals;
+    else delete state.drawings[localKey];
     saveDrawings();
     updateHistoryButtons();
   };
@@ -7796,10 +8314,11 @@ async function boot() {
   setupEditorDefaults();
   try {
     state.meta = await fetchJSON("/api/meta");
-  } catch (error) {
-    showMessage(`Cannot reach the server: ${error.message}`, true);
-    setStatus("Offline");
-    return;
+  } catch {
+    state.meta = fallbackMeta();
+    state.metaOffline = true;
+    showMessage(OFFLINE_META_MESSAGE, true);
+    setStatus("Offline \xB7 retrying");
   }
   await loadPersistedState();
   applyPanelWidth(state.settings.panelWidth);
@@ -7844,6 +8363,40 @@ async function boot() {
   }, 5e3);
   await loadData();
   fetchQuotes();
+  if (state.metaOffline) retryMeta();
+}
+async function retryMeta(attempt = 0) {
+  clearTimeout(state.metaRetry);
+  try {
+    const meta = await fetchJSON("/api/meta");
+    if (!meta || !Array.isArray(meta.intervals) || !meta.intervals.length) {
+      throw new Error("Invalid server metadata");
+    }
+    state.meta = meta;
+    state.metaOffline = false;
+    if (!meta.intervals.some((item) => item.id === state.interval)) {
+      const preferred = meta.intervals.find((item) => item.id === meta.defaultInterval);
+      state.interval = preferred ? preferred.id : meta.intervals[0].id;
+    }
+    const spec = meta.intervals.find((item) => item.id === state.interval);
+    if (spec && !spec.ranges.some((item) => item.id === state.range)) {
+      state.range = preferredRange(spec);
+    }
+    renderIntervals();
+    renderRanges();
+    if ($("chart-message").textContent === OFFLINE_META_MESSAGE) hideMessage();
+    setStatus("Connected");
+    if (!state.candles.length) loadData();
+    return;
+  } catch {
+    state.metaOffline = true;
+  }
+  if (attempt < 20) {
+    state.metaRetry = setTimeout(
+      () => retryMeta(attempt + 1),
+      Math.min(3e4, 2e3 + attempt * 1e3)
+    );
+  }
 }
 function setupEditorDefaults() {
   $("indicator-code").value = INDICATOR_TEMPLATE;

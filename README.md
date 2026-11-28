@@ -20,6 +20,12 @@ The script:
 `python app.py` still works for data-service-only development (on `:5000`
 by default), but the normal entry point is the Rust server.
 
+The data service binds `127.0.0.1` unless `PYVIEW_HOST` says otherwise, so the
+unauthenticated API is not on the LAN by accident; only the Rust edge listens
+publicly. Both servers send `Content-Security-Policy`, `X-Frame-Options: DENY`,
+`nosniff`, a referrer policy and a permissions policy, and the edge strips
+client-supplied credentials and forwarding headers before proxying.
+
 ### Docker
 
 No toolchain needed: the image builds the Rust server and installs the Python
@@ -67,6 +73,12 @@ The searchable instrument list covers 22 FX crosses, gold/silver plus WTI,
 Brent, natural gas and copper, the main cash indices (DAX, FTSE, Nikkei, ASX,
 Hang Seng, CAC, Stoxx, Russell 2000, VIX) and 15 crypto pairs, all with live
 spot ticks where the feed provides them.
+
+The symbol picker never depends on the network: `src/instruments.ts` ships the
+same catalog in the bundle, so the popular list, search (including aliases such
+as `btcusd` or `gold`) and the interval toolbar still work while `/api/meta` is
+slow or the data service is restarting. Server search results are merged in
+when they arrive, and the app retries `/api/meta` in the background.
 
 `XAUUSD247` is a separate 24/7 gold symbol. ThinkMarkets does not expose a
 public quote API for it, so it is priced from a keyless continuous XAU/USD spot
@@ -139,6 +151,17 @@ Beyond trend line, horizontal line, rectangle, Fibonacci and measure:
   the entry bar, drag the right grip to change how far the trade projects, and
   drag the target/stop/entry lines to resize the levels. Levels, span and
   settings are saved with the workspace.
+- **Position results** — the tool scans the candles inside the trade and marks
+  the bar that reached the target or the stop: the coloured zones stop there,
+  the remainder is dimmed, a vertical line plus a `TP`/`SL` badge appears at the
+  filled level, and the caption shows the realised result instead of a live
+  PnL. If one candle touches both levels the stop is assumed to have filled
+  first, because the intra-bar order is unknowable.
+- **Positions survive every timeframe** — anchors are stored as timestamps, so
+  a trade drawn on 1D is the same trade on 1H or 5m and after loading a longer
+  range: the chart re-finds its entry candle instead of reusing a bar number.
+  Positions are saved once per symbol and shown on every interval; other
+  drawings stay scoped to the interval they were drawn on.
 - **Fixed Range Volume Profile** — drag a time range; volume is binned over the
   prices that range traded (each bar's volume spread across its high-low), with
   a point-of-control line and the value area (VAH/VAL, 70% by default). Select
