@@ -213,6 +213,17 @@ Built-in overlay/separate indicators live in `src/indicators.ts`.
 - Custom scripts use the same runtime with `candles`, `ta`, `input`, `plot`,
   `box`, `seg`, `label`, `marker` and `ctx`.
 
+Shape-only studies (Liquidity Pools, Order Blocks, Market Structure, Support &
+Resistance, Trendlines, Equal Highs & Lows, Voids, Premium/Discount, Killzones,
+Divergences) stay loaded when a timeframe simply has no setups: they draw
+nothing instead of failing with "produced no output", so switching interval no
+longer makes a study disappear from the legend. Zones are recomputed from each
+timeframe's bars, as in TradingView; a live liquidity pool now extends to the
+current bar on every interval instead of stopping at its last contact bar.
+Trading Sessions and ICT Killzones are intraday windows: on 1D and higher they
+remain in the list without drawing, because a daily bar cannot show an hour
+window (previously Killzones painted an incorrect Asia-only box there).
+
 ### Calendar (Factory) panel
 
 The calendar never blocks a page load. `/api/factory` answers from the last
@@ -227,6 +238,10 @@ when the payload is older than a minute. Cold open measured 4 ms instead of the
   built-in indicator against the loaded candles in headless Chrome and reports
   plots/boxes/lines/labels/markers, so indicator changes are verified without
   clicking through the UI. All 32 built-ins pass (15 LuxAlgo-labelled).
+
+- Indicator output across 1m/5m/15m/1h/1D/1W/1M (headless `runIndicator`):
+  every built-in returns `ok` on every timeframe, and live liquidity zones
+  reach the newest bar.
 
 - `python3 -m py_compile app.py`
 - `npm run build`

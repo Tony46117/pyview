@@ -753,6 +753,9 @@ for (const gap of luxFvgs(maxGaps, extend)) {
     name: 'Order Blocks [LuxAlgo]',
     short: 'OB',
     pane: 'overlay',
+    // A quiet timeframe can legitimately have no unmitigated block. That must
+    // read as "nothing to draw", not as a broken study that vanishes.
+    allowEmpty: true,
     code: `indicator({ pane: 'overlay' })
 ${LUX_HELPERS}
 
@@ -779,6 +782,7 @@ for (const ob of luxOrderBlocks(structure.events, maxBlocks * 4, projection)) {
     name: 'Market Structure (BOS / CHoCH) [LuxAlgo]',
     short: 'MS',
     pane: 'overlay',
+    allowEmpty: true,
     code: `indicator({ pane: 'overlay' })
 ${LUX_HELPERS}
 
@@ -821,6 +825,7 @@ if (showSwings) {
   {
     id: 'builtin:lux-sr',
     name: 'Support & Resistance Levels with Breaks [LuxAlgo]',
+    allowEmpty: true,
     short: 'S/R',
     pane: 'overlay',
     code: `indicator({ pane: 'overlay' })
@@ -867,6 +872,7 @@ drawLevels(pivots.lows, false)
   {
     id: 'builtin:lux-trendlines',
     name: 'Trendlines with Breaks [LuxAlgo]',
+    allowEmpty: true,
     short: 'TL',
     pane: 'overlay',
     code: `indicator({ pane: 'overlay' })
@@ -914,6 +920,7 @@ drawTrendlines(pivots.lows, false)
   {
     id: 'builtin:lux-eqhl',
     name: 'Equal Highs & Lows [LuxAlgo]',
+    allowEmpty: true,
     short: 'EQH/EQL',
     pane: 'overlay',
     code: `indicator({ pane: 'overlay' })
@@ -1063,15 +1070,14 @@ if (showPoc) {
     name: 'Trading Sessions',
     short: 'SESSIONS',
     pane: 'overlay',
+    allowEmpty: true,
     code: `indicator({ pane: 'overlay' })
 
 // Trading Sessions, ported from the TradingView sessions indicator.
 // Wall-clock times come from IANA zones, so London/New York automatically
 // follow daylight-saving changes (no fixed GMT offsets).
 const interval = String(ctx.meta && ctx.meta.interval || '')
-if (interval === '1d' || interval === '1wk' || interval === '1mo') {
-  throw new Error('Trading Sessions works on intraday timeframes only.')
-}
+if (interval === '1d' || interval === '1wk' || interval === '1mo') return
 
 const showNames = input.bool('Show session names', true)
 const showOC = input.bool('Draw session open and close lines', true)
@@ -1478,7 +1484,12 @@ function drawZones(zones, color, bull) {
   for (const zone of zones) {
     const top = Math.max(zone.top, zone.bottom)
     const bottom = Math.min(zone.top, zone.bottom)
-    box(zone.left, zone.right, top, bottom, {
+    // A live pool runs to the current bar (its lineEnd), not just to the last
+    // contact bar. Drawing the shaded box to the same edge as its level line
+    // keeps the zone attached to the live right edge on every timeframe
+    // instead of looking truncated for a different number of bars on each.
+    const end = Math.max(zone.right, zone.lineEnd == null ? zone.right : zone.lineEnd)
+    box(zone.left, end, top, bottom, {
       color: color,
       opacity: 0.15,
       border: color,
@@ -1488,7 +1499,6 @@ function drawZones(zones, color, bull) {
     // The level line (and its volume label) runs to the current bar until the
     // pool is mitigated.
     const level = bull ? top : bottom
-    const end = Math.max(zone.right, zone.lineEnd == null ? zone.right : zone.lineEnd)
     seg(zone.left, level, end, level, { color: color, width: 1 })
     if (volTog) {
       label(end, level, {
@@ -1510,6 +1520,7 @@ drawZones(bearZones, bearColor, false)
     name: 'Liquidity Voids [LuxAlgo]',
     short: 'VOID',
     pane: 'overlay',
+    allowEmpty: true,
     code: `indicator({ pane: 'overlay' })
 
 const maxVoids = input.number('Max voids', 12)
@@ -1564,6 +1575,7 @@ for (const v of live) {
     name: 'Premium / Discount Zones [LuxAlgo]',
     short: 'P/D',
     pane: 'overlay',
+    allowEmpty: true,
     code: `indicator({ pane: 'overlay' })
 
 const rangeLength = input.number('Range length', 120)
@@ -1612,7 +1624,14 @@ if (Number.isFinite(hi) && Number.isFinite(lo) && hi > lo) {
     name: 'ICT Killzones [LuxAlgo]',
     short: 'KZ',
     pane: 'overlay',
+    allowEmpty: true,
     code: `indicator({ pane: 'overlay' })
+
+// Killzones are intraday windows: a daily bar cannot show an hour range, and
+// drawing the 00:00 session on it would be wrong. Skip the study cleanly on
+// daily and higher instead of painting a misleading Asia box.
+const killzoneInterval = String(ctx.meta && ctx.meta.interval || '')
+if (killzoneInterval === '1d' || killzoneInterval === '1wk' || killzoneInterval === '1mo') return
 
 const showAsia = input.bool('Asia 00-04 UTC', true)
 const showLondon = input.bool('London 07-10 UTC', true)
@@ -1811,6 +1830,7 @@ for (let i = 1; i < n; i++) {
     name: 'Divergences (RSI) [LuxAlgo]',
     short: 'DIV',
     pane: 'overlay',
+    allowEmpty: true,
     code: `indicator({ pane: 'overlay' })
 ${LUX_HELPERS}
 
