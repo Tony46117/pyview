@@ -1884,6 +1884,56 @@ body {
   white-space: nowrap;
 }
 
+.tv-tz-wrap {
+  flex: 0 0 auto;
+}
+
+.tv-tz-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
+.tv-tz-button:hover,
+.tv-tz-button:focus-visible {
+  background: var(--tv-surface);
+  color: #fff;
+  outline: none;
+}
+
+.tv-tz-button .caret {
+  font-size: 9px;
+}
+
+.tv-tz-menu {
+  top: auto;
+  bottom: 28px;
+  left: auto;
+  right: 0;
+  min-width: 208px;
+  max-height: 340px;
+  overflow-y: auto;
+}
+
+.tv-tz-menu .menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.tv-tz-menu .tz-time {
+  color: #787b86;
+  font-variant-numeric: tabular-nums;
+}
+
 /* replay bar */
 .replay-bar {
   position: absolute;
@@ -2408,6 +2458,44 @@ body {
   color: #787b86;
   font-size: 9px;
   letter-spacing: 0.4px;
+}
+
+.tv-search-cats {
+  display: flex;
+  gap: 6px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--tv-border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tv-search-cats::-webkit-scrollbar {
+  display: none;
+}
+
+.search-cat {
+  flex: 0 0 auto;
+  padding: 5px 12px;
+  border: 1px solid #2a2e39;
+  border-radius: 14px;
+  background: #1e222d;
+  color: #b2b5be;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.search-cat:hover {
+  color: #fff;
+  border-color: #4c525e;
+}
+
+.search-cat.active {
+  background: #2962ff;
+  border-color: #2962ff;
+  color: #fff;
 }
 
 .tv-search-results {
@@ -3054,4 +3142,105 @@ body {
   .indicator-modal-field {
     grid-template-columns: minmax(0, 1fr) 104px;
   }
+}
+
+/* Favourite timeframes, always one tap away in the header. */
+.timeframe-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  max-width: min(52vw, 620px);
+  padding: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.timeframe-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.timeframe-chip {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--tv-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.timeframe-chip:hover {
+  background: var(--tv-surface);
+}
+
+.timeframe-chip.active {
+  background: #2962ff;
+  color: #fff;
+}
+
+.menu-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.menu-row .seg {
+  flex: 1 1 auto;
+}
+
+.fav-star {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 27px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: #5d606b;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.fav-star:hover {
+  color: #f0b90b;
+}
+
+.fav-star.active {
+  color: #f0b90b;
+}
+
+/* Favourite timeframes: their own row so the toolbar cannot squeeze them. */
+.timeframe-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  height: 32px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--tv-border);
+  background: var(--tv-bg);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.timeframe-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.timeframe-strip-label {
+  flex: 0 0 auto;
+  color: var(--tv-muted);
+  font-size: 10px;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+}
+
+.timeframe-strip .timeframe-bar {
+  max-width: none;
+  flex: 1 1 auto;
+  overflow: visible;
 }

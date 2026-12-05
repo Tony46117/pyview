@@ -5,14 +5,11 @@
  * shared background tick tapes need a real process), so this Worker implements
  * the same /api contract directly on top of the upstream HTTP/WebSocket feeds:
  * Yahoo Finance for history and non-spot quotes, Biquote's keyless MT5 API for
- * true spot ticks, and Deriv's public WebSocket gateway for synthetic indices.
+ * true spot ticks, and AFX's public Nairobi board for NSE Kenya equities.
  * Workspaces are stored in Workers KV.
  */
 
 import CONFIG from './config.js';
-import { SynthTape } from './tape.js';
-
-export { SynthTape };
 
 const YAHOO_HEADERS = {
   'User-Agent':
@@ -20,10 +17,14 @@ const YAHOO_HEADERS = {
   Accept: 'application/json,text/plain,*/*',
 };
 const SYMBOL_RE = /^[A-Za-z0-9.^=_\-]{1,24}$/;
-const FEED_DERIV = 'Deriv · synthetic';
+const FEED_NSE = 'AFX · Nairobi Securities Exchange';
 const FEED_SPOT = 'Biquote · MT5 spot';
 const BIQUOTE_API = 'https://biquote.io';
 const BIQUOTE_LIMITS = { '1m': 300, '5m': 288, '15m': 192, '30m': 192, '1h': 168 };
+// Yahoo has no 3m/45m/2h/4h/6h interval, so those are folded from the nearest
+// base series. Seconds are built from live ticks in the browser instead.
+const INTERVAL_MS = { '1m': 60000, '5m': 300000, '15m': 900000, '30m': 1800000, '60m': 3600000 };
+const RESAMPLE = { '3m': 3, '45m': 3, '2h': 2, '4h': 4, '6h': 6 };
 const LIVE_INTERVAL = { '1m': '1m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1h' };
 
 /* ------------------------------------------------------------------ helpers */
@@ -42,6 +43,24 @@ const json = (body, status = 200) =>
   });
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Fold base candles into larger buckets, keeping open/high/low/close/volume. */
+function resampleCandles(candles, bucketMs) {
+  const out = [];
+  for (const bar of candles) {
+    const bucket = Math.floor(bar[0] / bucketMs) * bucketMs;
+    const last = out[out.length - 1];
+    if (!last || last[0] !== bucket) {
+      out.push([bucket, bar[1], bar[2], bar[3], bar[4], bar[5] || 0]);
+      continue;
+    }
+    last[2] = Math.max(last[2], bar[2]);
+    last[3] = Math.min(last[3], bar[3]);
+    last[4] = bar[4];
+    last[5] += bar[5] || 0;
+  }
+  return out;
+}
 
 /** Cache API helper: several clients share one upstream fetch per TTL. */
 async function cachedJSON(key, ttlSeconds, loader) {
@@ -70,7 +89,7 @@ async function cachedJSON(key, ttlSeconds, loader) {
 }
 
 const canonical = (symbol) => CONFIG.aliases[symbol.toUpperCase()] || symbol.toUpperCase();
-const isDeriv = (symbol) => Boolean(CONFIG.deriv[symbol.toUpperCase()]);
+const isNse = (symbol) => /\.NR$/.test(symbol.toUpperCase());
 const isSpot = (symbol) => Boolean(CONFIG.spot[symbol.toUpperCase()]);
 const metaFor = (symbol) =>
   CONFIG.instruments.find((item) => item.symbol === symbol.toUpperCase()) || {};
@@ -164,21 +183,113 @@ async function yahooSearch(query) {
   return Array.isArray(payload?.quotes) ? payload.quotes : [];
 }
 
-/* -------------------------------------------------------------------- Deriv */
+/* --------------------------------------------------------------- NSE Kenya */
 
-/** One shared Durable Object owns the single Deriv WebSocket. */
-function tape(env) {
-  return env.TAPE.get(env.TAPE.idFromName('deriv'));
+const NSE_BASE = 'https://afx.kwayisi.org';
+const nseTicker = (symbol) => symbol.toUpperCase().replace(/\.NR$/, '');
+const nseDateMs = (iso) => {
+  const [year, month, day] = iso.split('-').map(Number);
+  return Date.UTC(year, month - 1, day);
+};
+
+async function nseHTML(path) {
+  // AFX is a slow origin (the per-counter chart script takes ~10 s cold), so
+  // give it room; responses are cached for 15 minutes after the first hit.
+  const response = await fetch(`${NSE_BASE}${path}`, { headers: YAHOO_HEADERS, signal: AbortSignal.timeout(25000) });
+  if (!response.ok) throw new Error(`Nairobi feed returned ${response.status}`);
+  return response.text();
 }
 
-async function tapeJSON(env, path, ttlSeconds) {
-  const load = async () => {
-    const response = await tape(env).fetch(new Request(`https://deriv-tape.internal${path}`));
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || `Deriv tape ${response.status}`);
-    return payload;
-  };
-  return ttlSeconds ? cachedJSON(`tape:${path}`, ttlSeconds, load) : load();
+/** One board fetch serves every Nairobi quote; KV keeps it fast and fresh. */
+async function nseBoard(env) {
+  if (env?.WORKSPACE) {
+    const stored = await env.WORKSPACE.get('nse:board', 'json').catch(() => null);
+    if (stored?.quotes && Object.keys(stored.quotes).length) return stored.quotes;
+  }
+  return cachedJSON('nse:board', 60, async () => {
+    const html = await nseHTML('/nse/');
+    const quotes = {};
+    const pattern =
+      /<a href=https:\/\/afx\.kwayisi\.org\/nse\/([a-z0-9]+)\.html title="([^"]+)">([A-Z0-9]+)<\/a><td><a [^>]*>[^<]+<\/a><td>([\d,]*)<td>([\d.,]*)<td(?: class=(?:hi|lo))?>([+-]?[\d.,]*)</g;
+    for (const match of html.matchAll(pattern)) {
+      const [, slug, rawName, ticker, volume, rawPrice, rawChange] = match;
+      const price = round(rawPrice.replace(/,/g, ''));
+      if (price === null) continue;
+      const change = round(rawChange.replace(/,/g, ''));
+      const previousClose = change === null ? null : round(price - change);
+      quotes[ticker] = {
+        slug,
+        name: rawName.replace(/&amp;/g, '&'),
+        price,
+        change,
+        previousClose,
+        changePct: previousClose ? round((change / previousClose) * 100, 3) : null,
+        volume: Number(String(volume).replace(/,/g, '')) || 0,
+      };
+    }
+    if (!Object.keys(quotes).length) throw new Error('Nairobi board was empty');
+    if (env?.WORKSPACE) {
+      await env.WORKSPACE.put('nse:board', JSON.stringify({ savedAt: Date.now(), quotes }), {
+        expirationTtl: 86400,
+      }).catch(() => {});
+    }
+    return quotes;
+  });
+}
+
+/** AFX ships the full daily close series as a tiny Highcharts script. */
+async function nseCloses(env, symbol) {
+  const ticker = nseTicker(symbol);
+  const stored = env?.WORKSPACE ? await env.WORKSPACE.get(`nse:closes:${ticker}`, 'json').catch(() => null) : null;
+  if (Array.isArray(stored) && stored.length) return stored;
+  const rows = await cachedJSON(`nse:closes:${ticker}`, 900, async () => {
+    const script = await nseHTML(`/chart/nse/${ticker.toLowerCase()}`);
+    const out = [];
+    const pattern = /\[d\("(\d{4}-\d{2}-\d{2})"\),([\d.]+)\]/g;
+    for (const match of script.matchAll(pattern)) out.push([nseDateMs(match[1]), Number(match[2])]);
+    return out;
+  });
+  if (!rows.length) throw new Error(`No Nairobi prices for ${symbol}.`);
+  if (env?.WORKSPACE) {
+    await env.WORKSPACE.put(`nse:closes:${ticker}`, JSON.stringify(rows), { expirationTtl: 604800 }).catch(() => {});
+  }
+  return rows;
+}
+
+const NSE_RANGE_DAYS = { '1d': 1, '5d': 7, '1mo': 31, '3mo': 92, '6mo': 183, '1y': 365, '2y': 730, '5y': 1826, max: 0 };
+
+/** Nairobi is an end-of-day market: intraday intervals reuse the daily bars. */
+function nseCandles(rows, intervalKey, range) {
+  let series = rows.map(([stamp, close], index) => {
+    const previous = index ? rows[index - 1][1] : close;
+    return [stamp, previous, Math.max(previous, close), Math.min(previous, close), close, 0];
+  });
+  if (intervalKey === '1wk' || intervalKey === '1mo') {
+    const buckets = new Map();
+    for (const bar of series) {
+      const date = new Date(bar[0]);
+      const key =
+        intervalKey === '1mo'
+          ? `${date.getUTCFullYear()}-${date.getUTCMonth()}`
+          : `${date.getUTCFullYear()}-${Math.floor((bar[0] - Date.UTC(date.getUTCFullYear(), 0, 1)) / 604800000)}`;
+      const bucket = buckets.get(key);
+      if (!bucket) {
+        buckets.set(key, [bar[0], bar[1], bar[2], bar[3], bar[4], 0]);
+        continue;
+      }
+      bucket[2] = Math.max(bucket[2], bar[2]);
+      bucket[3] = Math.min(bucket[3], bar[3]);
+      bucket[4] = bar[4];
+    }
+    series = [...buckets.values()];
+  }
+  const cutoff =
+    range === 'max'
+      ? 0
+      : range === 'ytd'
+        ? Date.UTC(new Date().getUTCFullYear(), 0, 1)
+        : Date.now() - (NSE_RANGE_DAYS[range] ?? 183) * 86400000;
+  return series.filter((bar) => bar[0] >= cutoff);
 }
 
 /* ------------------------------------------------------------------ Biquote */
@@ -308,6 +419,8 @@ async function apiMeta() {
       ranges: spec.ranges.map((range) => ({ id: range, label: CONFIG.ranges[range] })),
     })),
     popular: CONFIG.instruments.filter((item) => CONFIG.popular.includes(item.symbol)),
+    categories: [...new Set(CONFIG.instruments.map((item) => item.category).filter(Boolean))],
+    instruments: CONFIG.instruments,
     runtime: 'cloudflare-workers',
   });
 }
@@ -321,26 +434,36 @@ async function apiHistory(url, env) {
   if (!spec) return json({ error: `Unsupported interval: ${intervalKey}` }, 400);
   if (!spec.ranges.includes(range)) return json({ error: `Range ${range} is not available for ${intervalKey} bars.` }, 400);
 
+  if (intervalKey === '15s' || intervalKey === '30s') {
+    return json({ error: 'Second bars are built from the live tape; turn Live on to chart them.' }, 400);
+  }
+
   const started = Date.now();
   try {
-    if (isDeriv(symbol)) {
-      const payload = await cachedJSON(`deriv-history:${symbol}:${intervalKey}:${range}`, intervalKey === '1m' || intervalKey === '5m' ? 2 : 8, async () => {
-        const { candles } = await tapeJSON(env, `/candles?symbol=${symbol}&interval=${intervalKey}&range=${range}`);
-        if (!candles?.length) throw new Error(`Deriv returned no candles for ${symbol}.`);
-        return { candles, timezone: 'UTC' };
-      });
+    if (isNse(symbol)) {
+      const rows = await nseCloses(env, symbol);
+      const candles = nseCandles(rows, intervalKey, range);
+      if (!candles.length) throw new Error(`No Nairobi prices for ${symbol} in this range.`);
+      const quote = (await nseBoard(env).catch(() => ({})))[nseTicker(symbol)];
+      if (quote?.price) {
+        const live = [...candles[candles.length - 1]];
+        live[4] = quote.price;
+        live[2] = Math.max(live[2], quote.price);
+        live[3] = Math.min(live[3], quote.price);
+        candles[candles.length - 1] = live;
+      }
       return json({
         symbol,
-        resolvedSymbol: symbol,
+        resolvedSymbol: nseTicker(symbol),
         interval: intervalKey,
         range,
-        timezone: 'UTC',
+        timezone: 'Africa/Nairobi',
         fetchMs: Date.now() - started,
         cached: false,
-        candles: payload.candles,
-        feed: FEED_DERIV,
-        delayed: Boolean(payload.delayed),
-        source: 'deriv',
+        candles,
+        feed: FEED_NSE,
+        delayed: true,
+        source: 'nse',
       });
     }
 
@@ -378,6 +501,8 @@ async function apiHistory(url, env) {
       yahooChart(symbol, intervalKey, range),
     );
     let candles = chart.candles;
+    const factor = RESAMPLE[intervalKey];
+    if (factor && INTERVAL_MS[spec.yf]) candles = resampleCandles(candles, INTERVAL_MS[spec.yf] * factor);
     let basis = 0;
     if (tick) {
       const aligned = alignCandles(candles, tick);
@@ -411,50 +536,28 @@ async function apiLive(url, env) {
   if (!CONFIG.intervals[intervalKey]) return json({ error: `Unsupported interval: ${intervalKey}` }, 400);
 
   try {
-    if (isDeriv(symbol)) {
-      const quote = await tapeJSON(env, `/tick?symbol=${symbol}`, 2).catch(() => ({}));
-      let candlePayload = await tapeJSON(env, `/candles?symbol=${symbol}&interval=${intervalKey}&range=1d`, 10).catch(
-        () => ({ candles: [] }),
-      );
-      if (!quote.tick && !(candlePayload.candles || []).length) {
-        // The most requested range is the one most likely to be cached.
-        candlePayload = await tapeJSON(env, `/candles?symbol=${symbol}&interval=${intervalKey}&range=6mo`, 10).catch(
-          () => ({ candles: [] }),
-        );
-      }
-      let tick = quote.tick;
-      if (!tick) {
-        // Deriv throttles connection attempts per IP; the last bar is still a
-        // truthful (if delayed) price, and the payload is flagged stale.
-        const rows = candlePayload.candles || [];
-        const last = rows[rows.length - 1];
-        if (!last) return json({ error: 'Deriv feed unavailable for this symbol.' }, 503);
-        tick = {
-          symbol,
-          price: last[4],
-          bid: null,
-          ask: null,
-          spread: null,
-          previousClose: null,
-          change: null,
-          changePct: null,
-          timestamp: last[0],
-          receivedAt: Date.now(),
-          ageMs: Math.max(0, Date.now() - last[0]),
-          marketState: 'open',
-          stale: true,
-          source: 'Deriv',
-          feed: `${FEED_DERIV} (delayed)`,
-        };
-      }
+    if (isNse(symbol)) {
+      const [rows, board] = await Promise.all([nseCloses(env, symbol), nseBoard(env).catch(() => ({}))]);
+      const quote = board[nseTicker(symbol)] || {};
+      const last = rows[rows.length - 1];
+      const price = quote.price ?? last[1];
+      const previousClose = quote.previousClose ?? (rows.length > 1 ? rows[rows.length - 2][1] : price);
       return json({
-        ...tick,
-        resolvedSymbol: symbol,
+        symbol,
+        resolvedSymbol: nseTicker(symbol),
         interval: intervalKey,
         liveInterval: intervalKey,
-        bars: (candlePayload.candles || []).slice(-3),
-        marketTime: tick.timestamp,
-        spot: spotMeta({ ...tick, symbol, stale: Boolean(tick.stale) }),
+        price,
+        previousClose,
+        change: quote.change ?? round(price - previousClose),
+        changePct: quote.changePct ?? round(previousClose ? ((price - previousClose) / previousClose) * 100 : 0, 3),
+        marketTime: last[0],
+        bars: [],
+        ageMs: Math.max(0, Date.now() - last[0]),
+        feed: FEED_NSE,
+        delayed: true,
+        marketState: 'closed',
+        stale: true,
       });
     }
 
@@ -526,16 +629,6 @@ async function apiStream(url, env) {
     'X-Accel-Buffering': 'no',
   };
 
-  if (isDeriv(symbol)) {
-    try {
-      const response = await tape(env).fetch(new Request(`https://deriv-tape.internal/stream?symbol=${symbol}`));
-      if (response.ok && response.body) return new Response(response.body, { headers });
-    } catch (error) {
-      console.error('deriv stream failed', String(error?.message || error));
-    }
-    return new Response('event: unsupported\ndata: {}\n\n', { headers });
-  }
-
   if (!isSpot(symbol)) return new Response('event: unsupported\ndata: {}\n\n', { headers });
 
   const encoder = new TextEncoder();
@@ -586,17 +679,13 @@ async function apiQuotes(url, env) {
   if (!requested.length) return json({ results: [] });
   const wanted = requested.slice(0, 15);
 
-  const synthetic = wanted.filter(isDeriv);
-  const spot = wanted.filter((symbol) => !isDeriv(symbol) && isSpot(symbol));
-  const yahoo = [...new Set(wanted.filter((symbol) => !isDeriv(symbol) && !isSpot(symbol)).map(canonical))];
+  const nairobi = wanted.filter(isNse);
+  const spot = wanted.filter((symbol) => !isNse(symbol) && isSpot(symbol));
+  const yahoo = [...new Set(wanted.filter((symbol) => !isNse(symbol) && !isSpot(symbol)).map(canonical))];
 
   try {
-    const [derivTape, spotTape, spark] = await Promise.all([
-      synthetic.length
-        ? tapeJSON(env, `/quotes?symbols=${encodeURIComponent(synthetic.join(','))}`, 3)
-            .then((payload) => payload.ticks || {})
-            .catch(() => ({}))
-        : Promise.resolve({}),
+    const [board, spotTape, spark] = await Promise.all([
+      nairobi.length ? nseBoard(env).catch(() => ({})) : Promise.resolve({}),
       spot.length ? biquoteTicks(spot) : Promise.resolve({}),
       yahoo.length ? yahooSpark(yahoo).catch(() => ({})) : Promise.resolve({}),
     ]);
@@ -605,8 +694,21 @@ async function apiQuotes(url, env) {
     for (const symbol of wanted) {
       const canonicalSymbol = canonical(symbol);
       let quote = null;
-      if (isDeriv(symbol)) {
-        quote = derivTape[symbol] || null;
+      if (isNse(symbol)) {
+        const row = board[nseTicker(symbol)];
+        if (row) {
+          quote = {
+            price: row.price,
+            previousClose: row.previousClose,
+            change: row.change,
+            changePct: row.changePct,
+            volume: row.volume,
+            time: Date.now(),
+            live: false,
+            stale: true,
+            feed: FEED_NSE,
+          };
+        }
       } else if (isSpot(symbol)) {
         quote = spotTape[symbol] || spark[canonicalSymbol] || null;
       } else {
@@ -617,9 +719,9 @@ async function apiQuotes(url, env) {
       results.push({
         symbol,
         ...quote,
-        name: meta.name || CONFIG.derivNames[symbol] || symbol,
-        exchange: meta.exchange || (isDeriv(symbol) ? 'DERIV' : ''),
-        type: meta.type || (isDeriv(symbol) ? 'Synthetic' : ''),
+        name: meta.name || symbol,
+        exchange: meta.exchange || (isNse(symbol) ? 'NSE' : ''),
+        type: meta.type || '',
         live: quote.live ?? !quote.stale,
         spot: quote.feed === FEED_SPOT ? spotMeta(quote) : quote.spot,
       });
@@ -635,53 +737,35 @@ async function apiOverview(url, env) {
   if (!SYMBOL_RE.test(symbol)) return json({ error: 'Invalid or missing symbol.' }, 400);
   try {
     let payload;
-    if (isDeriv(symbol)) {
-      // 1y is not cached as often as the default 6mo window, so fall back to
-      // whichever range the tape can serve.
-      let rows = [];
-      for (const span of ['1y', '6mo']) {
-        try {
-          const payload = await tapeJSON(env, `/candles?symbol=${symbol}&interval=1d&range=${span}`);
-          rows = payload.candles || [];
-        } catch {
-          rows = [];
-        }
-        if (rows.length) break;
-      }
-      if (!rows.length) throw new Error(`No daily history for ${symbol}.`);
-      const closes = rows.map((row) => row[4]);
-      const high = Math.max(...rows.map((row) => row[2]));
-      const low = Math.min(...rows.map((row) => row[3]));
+    if (isNse(symbol)) {
+      const rows = await nseCloses(env, symbol);
+      const closes = rows.map((row) => row[1]);
+      const tail = closes.slice(-252);
       const last = closes[closes.length - 1];
       const previous = closes.length > 1 ? closes[closes.length - 2] : last;
-      payload = {
+      const quote = (await nseBoard(env).catch(() => ({})))[nseTicker(symbol)] || {};
+      const price = quote.price ?? last;
+      const base = quote.previousClose ?? previous;
+      const meta = metaFor(symbol);
+      return json({
         symbol,
-        resolvedSymbol: symbol,
-        last: round(last),
-        previousClose: round(previous),
-        change: round(last - previous),
-        changePct: round(previous ? ((last - previous) / previous) * 100 : 0, 3),
-        high52: round(high),
-        low52: round(low),
+        resolvedSymbol: nseTicker(symbol),
+        last: round(price),
+        previousClose: round(base),
+        change: round(quote.change ?? price - base),
+        changePct: round(quote.changePct ?? (base ? ((price - base) / base) * 100 : 0), 3),
+        high52: round(Math.max(...tail)),
+        low52: round(Math.min(...tail)),
         avgVolume30: 0,
         performance: performanceOf(closes),
-        name: CONFIG.derivNames[symbol] || symbol,
-        exchange: 'DERIV',
-        type: 'Synthetic',
+        name: meta.name || quote.name || symbol,
+        exchange: 'NSE',
+        type: 'Equity',
         fetchMs: 0,
         cached: false,
-        feed: FEED_DERIV,
-        delayed: false,
-      };
-      const quote = await tapeJSON(env, `/tick?symbol=${symbol}`, 2).catch(() => ({}));
-      const tick = quote.tick;
-      if (tick) {
-        payload.last = tick.price;
-        payload.previousClose = tick.previousClose ?? payload.previousClose;
-        payload.change = tick.change ?? payload.change;
-        payload.changePct = tick.changePct ?? payload.changePct;
-      }
-      return json(payload);
+        feed: FEED_NSE,
+        delayed: true,
+      });
     }
 
     const chart = await cachedJSON(`overview:${canonical(symbol)}`, 300, () => yahooChart(symbol, '1d', '1y'));
@@ -728,7 +812,6 @@ async function apiOverview(url, env) {
     return json({ error: `Could not load overview: ${error.message}` }, 502);
   }
 }
-
 function performanceOf(closes) {
   const last = closes[closes.length - 1];
   const since = (days) => {
@@ -755,14 +838,11 @@ async function apiSearch(url) {
       add(item.symbol, item.name, item.exchange, item.type);
     }
   }
-  for (const [symbol, name] of Object.entries(CONFIG.derivNames)) {
-    if (needle.includes(symbol.toLowerCase()) || name.toLowerCase().includes(needle)) add(symbol, name, 'DERIV', 'Synthetic');
-  }
   for (const [alias, target] of Object.entries(CONFIG.aliases)) {
-    if (needle.includes(alias) || alias.includes(needle)) {
-      const meta = metaFor(target);
-      add(target, meta.name, meta.exchange, meta.type);
-    }
+    if (!needle.includes(alias.toLowerCase()) && !alias.toLowerCase().includes(needle)) continue;
+    const instrument = CONFIG.instruments.find((item) => item.symbol === alias) ||
+      CONFIG.instruments.find((item) => item.symbol === target);
+    if (instrument) add(instrument.symbol, instrument.name, instrument.exchange, instrument.type);
   }
   try {
     const quotes = await yahooSearch(needle);
@@ -916,7 +996,6 @@ async function handleApi(request, url, env) {
     if (path === '/api/factory') return await apiFactory(url);
     if (path === '/api/workspace') return await apiWorkspace(request, env);
     if (path === '/health') return json({ ok: true, runtime: 'cloudflare-workers' });
-    if (path === '/api/diag/deriv') return json(await tapeJSON(env, '/diag'));
     return json({ error: 'Not found.' }, 404);
   } catch (error) {
     return json({ error: String(error?.message || error) }, 500);

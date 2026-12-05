@@ -185,6 +185,9 @@ export class Chart {
     this.volumeVisible = true;
 
     this.meta = {};
+    // The chart time zone is chosen in the app; it falls back to the exchange
+    // zone reported with the data until the user picks one.
+    this.timezone = null;
     this.indicators = [];
     this.drawings = [];
     this.tool = 'cursor';
@@ -273,7 +276,7 @@ export class Chart {
     const previous = this.count;
     this.count = total;
     this.meta = meta || {};
-    this.formatters = this.buildFormatters(this.meta.timezone || 'UTC');
+    this.formatters = this.buildFormatters(this.timezone || this.meta.timezone || 'UTC');
     this.precision = this.pickPrecision(total ? this.close[total - 1] : 1, this.meta);
     this.labelCache.clear();
     this.heikin = null;
@@ -404,6 +407,7 @@ export class Chart {
     if (this.selectedId && !this.drawings.some((item) => item.id === this.selectedId)) {
       this.selectedId = null;
     }
+    this.reanchorDrawings();
     this.invalidate();
   }
 
@@ -512,7 +516,108 @@ export class Chart {
   }
 
   emitDrawings() {
+    // Persist a real timestamp with every anchor before the app saves it, so a
+    // position can be mapped back onto any timeframe later.
+    this.stampDrawingTimes();
     this.onDrawingsChange?.(this.drawings);
+  }
+
+  /* -------------------------------------------------------- drawing time */
+
+  /** Bar index for a time, fractional between bars and beyond the last one. */
+  indexAt(time) {
+    if (!this.count || !Number.isFinite(time)) return 0;
+    const first = this.times[0];
+    const lastTime = this.times[this.count - 1];
+    const step = this.barStepMs();
+    if (time <= first) return (time - first) / step;
+    if (time >= lastTime) return this.count - 1 + (time - lastTime) / step;
+    let lo = 0;
+    let hi = this.count - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.times[mid] < time) lo = mid + 1;
+      else hi = mid;
+    }
+    const next = lo;
+    const previous = Math.max(0, next - 1);
+    const span = this.times[next] - this.times[previous];
+    if (span <= 0) return next;
+    return previous + clamp((time - this.times[previous]) / span, 0, 1);
+  }
+
+  /** Store the bar time on every drawing anchor. */
+  stampDrawingTimes() {
+    for (const drawing of this.drawings) {
+      if (!drawing || !drawing.p1) continue;
+      const t1 = this.timeAt(drawing.p1.index);
+      if (Number.isFinite(t1)) drawing.p1 = { ...drawing.p1, time: t1 };
+      if (drawing.p2) {
+        const t2 = this.timeAt(drawing.p2.index);
+        if (Number.isFinite(t2)) drawing.p2 = { ...drawing.p2, time: t2 };
+      }
+      if (drawing.type === 'longpos' || drawing.type === 'shortpos') {
+        const end = drawing.p2 && Number.isFinite(drawing.p2.index) ? drawing.p2.index : drawing.p1.index + POSITION_BARS;
+        drawing.bars = Math.max(1, Math.round(end - drawing.p1.index));
+      }
+    }
+  }
+
+  /**
+   * Map every drawing back onto the current bars by time. Called after a data
+   * load, which is what lets a position survive a timeframe switch: the bar
+   * index is rebuilt, the price and the time stay put.
+   */
+  reanchorDrawings() {
+    if (!this.count) return;
+    for (const drawing of this.drawings) {
+      if (!drawing || !drawing.p1) continue;
+      if (Number.isFinite(drawing.p1.time)) {
+        drawing.p1 = { ...drawing.p1, index: this.indexAt(drawing.p1.time) };
+      } else if (Number.isFinite(drawing.p1.index)) {
+        const time = this.timeAt(drawing.p1.index);
+        if (Number.isFinite(time)) drawing.p1 = { ...drawing.p1, time };
+      }
+      if (drawing.p2) {
+        if (Number.isFinite(drawing.p2.time)) {
+          drawing.p2 = { ...drawing.p2, index: this.indexAt(drawing.p2.time) };
+        } else if (Number.isFinite(drawing.p2.index)) {
+          const time = this.timeAt(drawing.p2.index);
+          if (Number.isFinite(time)) drawing.p2 = { ...drawing.p2, time };
+        }
+      }
+      if (drawing.type === 'longpos' || drawing.type === 'shortpos') {
+        // A position is owned by its time anchor, but it must never fall off
+        // the chart when the timeframe or the loaded range changes. Keep its
+        // planned width and pin the entry to the bars we actually have; the
+        // drawing pass puts it at the nearest edge when its time is outside
+        // the visible window.
+        const width =
+          Number.isFinite(drawing.bars) && drawing.bars >= 2
+            ? Math.round(drawing.bars)
+            : clamp(
+                Math.round(
+                  (drawing.p2 && Number.isFinite(drawing.p2.index) ? drawing.p2.index : drawing.p1.index + POSITION_BARS) -
+                    drawing.p1.index,
+                ),
+                2,
+                240,
+              );
+        drawing.bars = width;
+        drawing.p1 = { ...drawing.p1, index: clamp(drawing.p1.index, 0, this.count - 1) };
+        drawing.p2 = { ...drawing.p2, index: drawing.p1.index + width };
+      }
+    }
+  }
+
+  /** Choose the display time zone for axes, crosshair and the clock. */
+  setTimezone(timezone) {
+    const next = timezone || 'UTC';
+    if (next === this.timezone && this.formatters) return;
+    this.timezone = next;
+    this.formatters = this.buildFormatters(next);
+    this.labelCache.clear();
+    this.invalidate();
   }
 
   autoView() {
@@ -1691,10 +1796,24 @@ export class Chart {
       const stopY = toY(levels.stop);
       const targetY = toY(levels.target);
       const span = this.positionBounds(drawing, geom);
-      const left = clamp(span.left, geom.layout.plotLeft, geom.layout.plotRight);
-      const right = clamp(span.right, geom.layout.plotLeft, geom.layout.plotRight);
-      // The box is fully to the left of the viewport right now.
-      if (right - left < 1) return;
+      const plotLeft = geom.layout.plotLeft;
+      const plotRight = geom.layout.plotRight;
+      // Keep a position visible even when its time span sits outside the
+      // current window (a 1m trade on a 1d chart, or a chart scrolled away).
+      // Instead of vanishing it, pin a readable box to the nearest chart edge.
+      const rawWidth = Math.max(6, Math.min(span.right - span.left, 240));
+      let left = Math.min(Math.max(span.left, plotLeft), plotRight - 6);
+      let right = Math.min(Math.max(span.right, plotLeft + 6), plotRight);
+      if (span.right < plotLeft) {
+        left = plotLeft + 1;
+        right = Math.min(plotRight, left + rawWidth);
+      } else if (span.left > plotRight) {
+        right = plotRight - 1;
+        left = Math.max(plotLeft, right - rawWidth);
+      } else if (right - left < 6) {
+        right = Math.min(plotRight, left + 6);
+        left = Math.max(plotLeft, right - 6);
+      }
       const rewardTop = Math.min(entryY, targetY);
       const rewardBottom = Math.max(entryY, targetY);
       const riskTop = Math.min(entryY, stopY);
@@ -1711,6 +1830,19 @@ export class Chart {
       // a faint "what could have been" area, exactly like a closed position.
       const hitX = outcome ? clamp(geom.xOf(outcome.index), left, right) : right;
       const liveX = Math.max(left, hitX);
+      // While the trade is open the zone it is moving into darkens with
+      // progress, and the slice already travelled is darker still, so the fill
+      // shows where price sits between entry and target/stop at a glance.
+      const rawMark = Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry;
+      const planTop = Math.min(levels.entry, levels.stop, levels.target);
+      const planBottom = Math.max(levels.entry, levels.stop, levels.target);
+      const mark = Math.min(Math.max(rawMark, planTop), planBottom);
+      const markY = clamp(toY(mark), Math.min(rewardTop, riskTop), Math.max(rewardBottom, riskBottom));
+      const rewardSpan = Math.abs(levels.target - levels.entry) || 1;
+      const riskSpan = Math.abs(levels.stop - levels.entry) || 1;
+      const move = (mark - levels.entry) * (long ? 1 : -1);
+      const rewardProgress = clamp(move / rewardSpan, 0, 1);
+      const riskProgress = clamp(-move / riskSpan, 0, 1);
 
       ctx.save();
       ctx.fillStyle = withAlpha(up, 0.16);
@@ -1721,6 +1853,10 @@ export class Chart {
         ctx.fillStyle = 'rgba(120, 123, 134, 0.07)';
         ctx.fillRect(liveX, rewardTop, right - liveX, Math.max(1, rewardBottom - rewardTop));
         ctx.fillRect(liveX, riskTop, right - liveX, Math.max(1, riskBottom - riskTop));
+      }
+      if (!outcome && Math.abs(markY - entryY) >= 1) {
+        ctx.fillStyle = withAlpha(move >= 0 ? up : down, 0.16 + 0.22 * Math.max(rewardProgress, riskProgress));
+        ctx.fillRect(left, Math.min(entryY, markY), right - left, Math.abs(markY - entryY));
       }
       ctx.setLineDash([5, 4]);
       ctx.lineWidth = clamp(Number(settings.lineWidth) || 1, 0.5, 8);
@@ -1783,10 +1919,7 @@ export class Chart {
       // trade is in profit and red while it is in drawdown. Shorts invert the
       // move so a falling price still reads as positive profit.
       if (showLabels) {
-        const markPrice = Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry;
-        const progress = levels.entry
-          ? ((markPrice - levels.entry) / levels.entry) * 100 * (long ? 1 : -1)
-          : 0;
+        const progress = levels.entry ? ((mark - levels.entry) / levels.entry) * 100 * (long ? 1 : -1) : 0;
         const text = `${progress >= 0 ? '+' : ''}${progress.toFixed(2)}%`;
         ctx.font = '600 10px ui-sans-serif, system-ui, -apple-system, sans-serif';
         ctx.textAlign = 'left';
@@ -2243,7 +2376,19 @@ export class Chart {
         const top = levels ? Math.min(geom.toY(levels.target), geom.toY(levels.stop)) : Math.min(y1, y2);
         const bottom = levels ? Math.max(geom.toY(levels.target), geom.toY(levels.stop)) : Math.max(y1, y2);
         const span = this.positionBounds(drawing, geom);
-        if (x >= span.left - 9 && x <= span.right + 9 && y >= top - 4 && y <= bottom + 4) return drawing;
+        const plotLeft = geom.layout.plotLeft;
+        const plotRight = geom.layout.plotRight;
+        const rawWidth = Math.max(6, Math.min(span.right - span.left, 240));
+        let left = Math.min(Math.max(span.left, plotLeft), plotRight - 6);
+        let right = Math.min(Math.max(span.right, plotLeft + 6), plotRight);
+        if (span.right < plotLeft) {
+          left = plotLeft + 1;
+          right = Math.min(plotRight, left + rawWidth);
+        } else if (span.left > plotRight) {
+          right = plotRight - 1;
+          left = Math.max(plotLeft, right - rawWidth);
+        }
+        if (x >= left - 9 && x <= right + 9 && y >= top - 4 && y <= bottom + 4) return drawing;
       } else {
         const left = Math.min(x1, x2) - 4;
         const right = Math.max(x1, x2) + 4;
@@ -2289,6 +2434,7 @@ export class Chart {
       const end = clamp(Math.min(start + POSITION_BARS, viewEnd - 1), start + 2, start + POSITION_BARS);
       drawing.p2 = { index: end, time: this.timeAt(end), price: stop };
       drawing.settings = { ...POSITION_DEFAULTS, ...(drawing.settings || {}) };
+      drawing.bars = Math.max(2, end - start);
     }
     this.drawings.push(drawing);
     this.selectedId = drawing.id;
@@ -3327,6 +3473,12 @@ export class Chart {
     }
     if (this.dragging) {
       const drag = this.dragging;
+      const drawing = this.getDrawing(drag.drawingId);
+      if (drag.moved && drawing && (drawing.type === 'longpos' || drawing.type === 'shortpos')) {
+        drawing.p1 = { ...drawing.p1, index: Math.round(drawing.p1.index) };
+        if (drawing.p2) drawing.p2 = { ...drawing.p2, index: Math.round(drawing.p2.index) };
+        if (drawing.levels) drawing.levels = { ...drawing.levels };
+      }
       this.dragging = null;
       if (drag.moved) this.emitDrawings();
       else this.onDrawingClick?.(drag.drawingId);

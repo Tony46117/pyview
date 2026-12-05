@@ -1,12 +1,15 @@
 import { Chart } from './chart';
 import { BUILTIN_INDICATORS, INDICATOR_TEMPLATE, runIndicator } from './indicators';
-import { POPULAR_INSTRUMENTS, lookupInstrument, searchInstruments } from './instruments';
+import { INSTRUMENTS, POPULAR_INSTRUMENTS, lookupInstrument, searchInstruments } from './instruments';
 import { initFactory } from './factory';
 import * as ta from './ta';
 
 const $ = (id) => document.getElementById(id);
 
 const SNAPSHOT_KEY = 'pyview.snapshot.v1';
+const COOKIE_KEY = 'pyview_settings';
+const COOKIE_DAYS = 180;
+const COOKIE_LIMIT = 3800;
 const CHART_TYPES = new Set(['candles', 'hollow', 'bars', 'line', 'area', 'heikin']);
 const TABS = new Set(['summary', 'indicators', 'objects', 'watchlist', 'alerts', 'settings']);
 const DEFAULT_SYMBOL = 'XAUUSD';
@@ -77,7 +80,9 @@ function fallbackMeta() {
   };
 }
 const SYMBOL_RE = /^[A-Za-z0-9.^=\-]{1,24}$/;
-const INTRADAY = new Set(['1m', '5m', '15m', '30m', '1h']);
+const INTRADAY = new Set(['15s', '30s', '1m', '3m', '5m', '15m', '30m', '45m', '1h', '2h', '4h', '6h']);
+const SECOND_INTERVALS = new Set(['15s', '30s']);
+const DEFAULT_FAVOURITES = ['1m', '5m', '15m', '1h', '4h', '1d'];
 const MAX_DATA_ROWS = 150;
 const DEFAULT_WATCHLIST = ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'BTC-USD'];
 const VOLUME_INDICATOR_ID = 'builtin:volume';
@@ -96,9 +101,14 @@ const DEFAULT_SETTINGS = {
   borderVisible: true,
   wickVisible: true,
   lineColor: '#2962ff',
-  live: false,
+  // Spot feeds stream by default, so a fresh chart moves without pressing
+  // Live; the toggle still turns the tape off for anyone who wants it.
+  live: true,
+  liveOff: false,
+  timezone: '',
   chartShift: 10,
   panelWidth: 360,
+  favouriteIntervals: [...DEFAULT_FAVOURITES],
 };
 
 const PANEL_MIN_WIDTH = 260;
@@ -559,11 +569,27 @@ function applySnapshot(snapshot) {
     if (luminance < 0.12 || state.settings.downColor === state.settings.upColor) {
       state.settings.downColor = DEFAULT_SETTINGS.downColor;
     }
-    for (const key of ['logScale', 'showGrid', 'live', 'borderVisible', 'wickVisible']) {
+    for (const key of ['logScale', 'showGrid', 'live', 'borderVisible', 'wickVisible', 'liveOff']) {
       state.settings[key] = Boolean(state.settings[key]);
     }
+    // Workspaces saved before the spot tape was always-on stored live:false;
+    // only an explicit tap on Live should keep the stream stopped.
+    if (state.settings.liveOff !== true) state.settings.live = true;
+    state.settings.timezone = typeof snapshot.settings.timezone === 'string' ? snapshot.settings.timezone : '';
     state.settings.chartShift = clampShift(state.settings.chartShift);
     state.settings.panelWidth = clampPanelWidth(snapshot.settings.panelWidth);
+    if (Array.isArray(snapshot.settings.favouriteIntervals)) {
+      // Old copies of the workspace stored labels such as "1D", not ids.
+      const ids = (state.meta?.intervals || []).map((item) => item.id);
+      const normalized = snapshot.settings.favouriteIntervals
+        .filter((id) => typeof id === 'string')
+        .map((id) => (ids.includes(id) ? id : ids.find((known) => known.toLowerCase() === id.toLowerCase())))
+        .filter((id): id is string => Boolean(id));
+      state.settings.favouriteIntervals = [...new Set(normalized)].slice(0, 12);
+      if (!state.settings.favouriteIntervals.length) {
+        state.settings.favouriteIntervals = [...DEFAULT_FAVOURITES];
+      }
+    }
     if (Object.prototype.hasOwnProperty.call(snapshot.settings, 'showVolume')) {
       state.legacyShowVolume = Boolean(snapshot.settings.showVolume);
       delete (state.settings as Record<string, unknown>).showVolume;
@@ -669,6 +695,50 @@ function collectSnapshot() {
   };
 }
 
+function cookieProfile() {
+  const profile = {
+    savedAt: Date.now(),
+    symbol: state.symbol,
+    name: state.name,
+    instrument: state.instrument,
+    interval: state.interval,
+    range: state.range,
+    settings: state.settings,
+    watchlist: state.watchlist,
+    tab: state.tab,
+    active: state.active.map(({ code, ...rest }) => rest),
+  };
+  // A cookie tops out around 4 KB; keep drawings, code and views out of it.
+  if (JSON.stringify(profile).length > COOKIE_LIMIT) delete (profile as { active?: unknown }).active;
+  return profile;
+}
+
+function writeCookie(name: string, value: string, days: number) {
+  const expires = new Date(Date.now() + days * 86400000).toUTCString();
+  document.cookie = `${name}=${encodeURIComponent(value)}; path=/; expires=${expires}; SameSite=Lax`;
+}
+
+function readCookie(name: string): string | null {
+  const match = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
+}
+
+function readCookieProfile() {
+  const raw = readCookie(COOKIE_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function persistState() {
   const snapshot = collectSnapshot();
   try {
@@ -676,17 +746,43 @@ function persistState() {
   } catch {
     /* storage may be unavailable */
   }
+  try {
+    writeCookie(COOKIE_KEY, JSON.stringify(cookieProfile()), COOKIE_DAYS);
+  } catch {
+    /* cookies may be blocked; localStorage and the server copy still hold it */
+  }
+  // The cookie above is the always-on copy. The server copy is a backup, and
+  // Cloudflare's free KV tier allows only 1,000 writes a day, so panning the
+  // chart must not burn a write every second. Only send changed snapshots, at
+  // most once every two minutes, and back off for hours if the quota is gone.
   clearTimeout(state.serverSaveTimer);
   state.serverSaveTimer = setTimeout(() => {
+    const body = JSON.stringify({ ...snapshot, savedAt: 0 });
+    if (body === lastServerSaved) return;
+    const now = Date.now();
+    if (now < lastServerSavedAt + 120000) return;
+    lastServerSaved = body;
+    lastServerSavedAt = now;
     fetch('/api/workspace', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(snapshot),
-    }).catch(() => {
-      /* keep the local copy */
-    });
-  }, 500);
+    })
+      .then((response) => {
+        if (!response.ok) {
+          // Quota or storage trouble: stop hammering and let the cookie lead.
+          lastServerSaved = '';
+          lastServerSavedAt = Date.now() + 6 * 3600000;
+        }
+      })
+      .catch(() => {
+        lastServerSaved = '';
+      });
+  }, 1200);
 }
+
+let lastServerSaved = '';
+let lastServerSavedAt = 0;
 
 const saveWorkspace = persistState;
 const saveCustoms = persistState;
@@ -725,8 +821,14 @@ async function loadPersistedState() {
   const localAt = local ? Number(local.savedAt) || 0 : 0;
   const chosen = local && localAt > serverAt ? local : serverAt ? server : local;
   if (chosen) applySnapshot(chosen);
+  // The cookie is a settings-only mirror written on every change, so it can be
+  // newer than both copies after a fast reload; it never carries drawings or
+  // saved views, which the base snapshot above has already restored.
+  const cookie = readCookieProfile();
+  const cookieAt = cookie ? Number(cookie.savedAt) || 0 : 0;
+  if (cookie && cookieAt > Math.max(serverAt, localAt)) applySnapshot(cookie);
   if (chosen && chosen === local && localAt > serverAt) persistState();
-  return Boolean(chosen);
+  return Boolean(chosen || cookie);
 }
 
 /* ------------------------------------------------------------------- data */
@@ -788,6 +890,28 @@ function applyHistory(data, { preserveView = false, fromCache = false } = {}) {
 
 async function loadData({ silent = false, preserveView = false, force = false } = {}) {
   if (state.replay) endReplay(false);
+  if (SECOND_INTERVALS.has(state.interval)) {
+    // No vendor sells a keyless 15s/30s history, so these charts are built from
+    // the live tick stream instead of a REST snapshot.
+    if (!state.settings.live) {
+      state.settings.live = true;
+      setupLive();
+    }
+    state.token += 1;
+    state.candles = [];
+    state.dataMeta = { symbol: state.symbol, interval: state.interval, range: state.range, candles: [] };
+    state.liveBarTime = null;
+    chart.setData([], { symbol: state.symbol, intervalLabel: intervalLabel(), name: state.name });
+    recomputeIndicators();
+    renderQuote();
+    renderSummary();
+    renderDataTable();
+    renderDetails();
+    setLoading(false);
+    showMessage(`${intervalLabel()} bars build from the live tick tape — keep this tab open.`, false);
+    setStatus(`Waiting for ${intervalLabel()} ticks…`);
+    return;
+  }
   const token = ++state.token;
   const key = `${state.symbol}|${state.interval}|${state.range}`;
   const cached = historyCache.get(key);
@@ -1042,7 +1166,7 @@ function renderDetails() {
 }
 
 function updateClock() {
-  const timezone = state.dataMeta?.timezone || 'UTC';
+  const timezone = state.settings.timezone || state.dataMeta?.timezone || 'UTC';
   let time = '—';
   try {
     const parts = new Intl.DateTimeFormat('en-GB', {
@@ -1058,7 +1182,12 @@ function updateClock() {
     time = new Date().toISOString().slice(11, 19);
   }
   $('tv-clock').textContent = time;
-  $('tv-tz').textContent = timezone.split('/').pop().replace(/_/g, ' ');
+  const tzLabel = state.settings.timezone
+    ? timezone.split('/').pop().replace(/_/g, ' ')
+    : `${(state.dataMeta?.timezone || 'UTC').split('/').pop().replace(/_/g, ' ')}`;
+  $('tv-tz').textContent = tzLabel;
+  const tzButton = $('tz-btn');
+  if (tzButton) tzButton.title = `Timezone: ${timezone} — click to change`;
 }
 
 /* ------------------------------------------------------------------ alerts */
@@ -1318,16 +1447,60 @@ function redoDrawing() {
 function renderIntervals() {
   const container = $('interval-buttons');
   container.innerHTML = '';
+  const favourites = new Set(state.settings.favouriteIntervals || []);
   for (const interval of state.meta?.intervals || []) {
+    const row = document.createElement('div');
+    row.className = 'menu-row';
     const button = document.createElement('button');
     button.type = 'button';
     button.className = `seg${interval.id === state.interval ? ' active' : ''}`;
     button.textContent = interval.label;
     button.addEventListener('click', () => selectInterval(interval.id));
-    container.appendChild(button);
+    const star = document.createElement('button');
+    star.type = 'button';
+    star.className = `fav-star${favourites.has(interval.id) ? ' active' : ''}`;
+    star.textContent = favourites.has(interval.id) ? '★' : '☆';
+    star.title = favourites.has(interval.id) ? 'Remove from favourites' : 'Pin to the top bar';
+    star.setAttribute('aria-label', `${star.title}: ${interval.label}`);
+    star.addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleFavouriteInterval(interval.id);
+    });
+    row.append(button, star);
+    container.appendChild(row);
   }
+  renderTimeframes();
   $('interval-label').textContent = intervalLabel();
   syncChartTypeUi();
+}
+
+function renderTimeframes() {
+  const bar = $('timeframe-bar');
+  if (!bar) return;
+  const intervals = state.meta?.intervals || [];
+  const chosen = (state.settings.favouriteIntervals || []).filter((id) =>
+    intervals.some((interval) => interval.id === id),
+  );
+  bar.innerHTML = '';
+  for (const id of chosen) {
+    const interval = intervals.find((item) => item.id === id);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `timeframe-chip${id === state.interval ? ' active' : ''}`;
+    button.textContent = interval.label;
+    button.title = `${interval.label} bars`;
+    button.addEventListener('click', () => selectInterval(id));
+    bar.appendChild(button);
+  }
+}
+
+function toggleFavouriteInterval(id) {
+  const list = state.settings.favouriteIntervals || [];
+  const next = list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
+  if (!next.length) return;
+  state.settings.favouriteIntervals = next;
+  saveWorkspace();
+  renderIntervals();
 }
 
 function syncChartTypeUi() {
@@ -1365,6 +1538,9 @@ function selectInterval(id) {
   if (!spec) return;
   if (state.replay) endReplay(false);
   state.interval = id;
+  // Second charts have no historical vendor feed: they are drawn from the live
+  // tape, so the live toggle switches itself on when one is picked.
+  if (SECOND_INTERVALS.has(id) && !state.settings.live) state.settings.live = true;
   if (!spec.ranges.some((range) => range.id === state.range)) {
     state.range = preferredRange(spec);
   }
@@ -2465,13 +2641,26 @@ function groupFor(result) {
   return SEARCH_GROUPS[String(result.type || '').toLowerCase()] || 'OTHER';
 }
 
+const SEARCH_CATEGORY_ORDER = [
+  'Popular',
+  'Forex',
+  'Commodities',
+  'Stocks',
+  'NSE Kenya',
+  'Indices',
+  'Futures',
+  'ETFs',
+  'Crypto',
+];
+let searchCategory = 'Popular';
+
 function openSearch() {
   const overlay = $('search-overlay');
   overlay.hidden = false;
   const input = $('symbol-input');
   input.value = '';
   input.focus();
-  showPopular();
+  showCategory(searchCategory);
 }
 
 function closeSearch() {
@@ -2487,14 +2676,14 @@ function setupSearch() {
     clearTimeout(state.searchTimer);
     const query = input.value.trim();
     if (!query) {
-      showPopular();
+      showCategory(searchCategory);
       return;
     }
     state.searchTimer = setTimeout(() => runSearch(query), 160);
   });
 
   input.addEventListener('focus', () => {
-    if (!input.value.trim()) showPopular();
+    if (!input.value.trim()) showCategory(searchCategory);
   });
 
   input.addEventListener('keydown', (event) => {
@@ -2526,6 +2715,14 @@ function setupSearch() {
     const result = state.searchResults[Number(item.dataset.index)];
     if (result) chooseSymbol(result);
   });
+
+  // A pending debounce must not outlive the page: flush the cookie and the
+  // server copy as soon as the tab is hidden.
+  const flush = () => {
+    if (document.visibilityState === 'hidden') persistState();
+  };
+  document.addEventListener('visibilitychange', flush);
+  window.addEventListener('pagehide', () => persistState());
 }
 
 function pickEnterResult() {
@@ -2540,10 +2737,46 @@ function pickEnterResult() {
 }
 
 function showPopular() {
+  showCategory('Popular');
+}
+
+function showCategory(name) {
+  searchCategory = name;
   state.searchToken += 1;
-  state.searchResults = POPULAR_INSTRUMENTS.map((item) => ({ ...item }));
+  // Prefer the server catalog when it arrives (it carries the categories),
+  // but fall back to the bundled one so the picker still works offline.
+  const instruments = state.meta?.instruments?.length ? state.meta.instruments : INSTRUMENTS;
+  const popular = state.meta?.popular?.length ? state.meta.popular : POPULAR_INSTRUMENTS;
+  state.searchResults =
+    name === 'Popular'
+      ? popular.map((item) => ({ ...item, type: item.type || '' }))
+      : instruments.filter((item) => item.category === name);
   state.searchIndex = -1;
-  renderSearchResults(state.searchResults, 'Popular symbols');
+  renderSearchCategories();
+  renderSearchResults(state.searchResults, `No ${name} symbols available.`);
+}
+
+function renderSearchCategories() {
+  const box = $('search-categories');
+  if (!box) return;
+  const available = new Set((state.meta?.categories || []).filter(Boolean));
+  const names = SEARCH_CATEGORY_ORDER.filter((name) => name === 'Popular' || available.has(name));
+  for (const name of state.meta?.categories || []) {
+    if (name && !names.includes(name)) names.push(name);
+  }
+  box.innerHTML = '';
+  for (const name of names) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'search-cat';
+    chip.textContent = name;
+    chip.classList.toggle('active', name === searchCategory);
+    chip.addEventListener('click', () => {
+      $('symbol-input').value = '';
+      showCategory(name);
+    });
+    box.appendChild(chip);
+  }
 }
 
 async function runSearch(query) {
@@ -2793,7 +3026,7 @@ function computeSummary() {
       'Average volume': formatCompact(volumeSum / Math.max(1, state.candles.length)),
       'ATR (14)': atrValue == null ? '—' : `${fmtNumber(atrValue)} (${((atrValue / price) * 100).toFixed(2)}%)`,
       Bars: String(state.candles.length),
-      Timezone: state.dataMeta?.timezone || '—',
+      Timezone: state.settings.timezone || state.dataMeta?.timezone || '—',
       Interval: `${intervalLabel()} · ${rangeLabel()}`,
     },
   };
@@ -3057,10 +3290,109 @@ function updateSetting(key, value) {
   state.settings[key] = value;
   chart.setOptions(chartOptionsFromSettings());
   if (key === 'chartShift') chart.setChartShift(value);
-  if (key === 'live') setupLive();
+  if (key === 'live') {
+    // Remember an explicit stop so a reload does not silently switch it on.
+    state.settings.liveOff = !value;
+    setupLive();
+  }
+  if (key === 'timezone') {
+    chart.setTimezone(value || null);
+    updateClock();
+    renderDataTable();
+    renderDetails();
+  }
   syncSettingsUi();
   syncChartTypeUi();
   saveWorkspace();
+}
+
+// Offered in the bottom-bar UTC button. "Exchange time" follows the zone the
+// data feed reports for the symbol; the rest are fixed display zones.
+const TIMEZONE_OPTIONS: Array<[string, string]> = [
+  ['', 'Exchange time'],
+  ['UTC', 'UTC'],
+  ['Africa/Nairobi', 'Nairobi'],
+  ['Africa/Lagos', 'Lagos'],
+  ['Africa/Johannesburg', 'Johannesburg'],
+  ['Europe/London', 'London'],
+  ['Europe/Paris', 'Paris'],
+  ['Europe/Berlin', 'Berlin'],
+  ['Europe/Zurich', 'Zurich'],
+  ['Europe/Istanbul', 'Istanbul'],
+  ['Europe/Moscow', 'Moscow'],
+  ['America/New_York', 'New York'],
+  ['America/Chicago', 'Chicago'],
+  ['America/Los_Angeles', 'Los Angeles'],
+  ['America/Toronto', 'Toronto'],
+  ['America/Sao_Paulo', 'Sao Paulo'],
+  ['Asia/Dubai', 'Dubai'],
+  ['Asia/Karachi', 'Karachi'],
+  ['Asia/Kolkata', 'Mumbai'],
+  ['Asia/Dhaka', 'Dhaka'],
+  ['Asia/Bangkok', 'Bangkok'],
+  ['Asia/Jakarta', 'Jakarta'],
+  ['Asia/Singapore', 'Singapore'],
+  ['Asia/Hong_Kong', 'Hong Kong'],
+  ['Asia/Shanghai', 'Shanghai'],
+  ['Asia/Tokyo', 'Tokyo'],
+  ['Asia/Seoul', 'Seoul'],
+  ['Australia/Sydney', 'Sydney'],
+  ['Pacific/Auckland', 'Auckland'],
+];
+
+function timezoneClock(zone: string) {
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      timeZone: zone || 'UTC',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date());
+  } catch {
+    return '—';
+  }
+}
+
+function setupTimezoneMenu() {
+  const button = $('tz-btn');
+  const menu = $('tz-menu');
+  if (!button || !menu) return;
+
+  const renderMenu = () => {
+    const current = state.settings.timezone || '';
+    menu.innerHTML = '';
+    for (const [id, label] of TIMEZONE_OPTIONS) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = `menu-item${id === current ? ' active' : ''}`;
+      const name = document.createElement('span');
+      name.textContent = label;
+      const time = document.createElement('span');
+      time.className = 'tz-time';
+      time.textContent = timezoneClock(id || state.dataMeta?.timezone || 'UTC');
+      item.append(name, time);
+      item.addEventListener('click', () => {
+        updateSetting('timezone', id);
+        menu.hidden = true;
+      });
+      menu.appendChild(item);
+    }
+  };
+
+  button.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (menu.hidden) renderMenu();
+    menu.hidden = !menu.hidden;
+  });
+  document.addEventListener('click', (event) => {
+    if (menu.hidden) return;
+    const target = event.target;
+    if (target instanceof Node && (menu.contains(target) || button.contains(target))) return;
+    menu.hidden = true;
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') menu.hidden = true;
+  });
 }
 
 function mergeLiveBars(bars) {
@@ -3124,6 +3456,35 @@ function syncLatestCandle(price, timestamp) {
   last[3] = Math.min(last[3], price);
 }
 
+function appendSecondBar(price, timestamp) {
+  const size = state.interval === '15s' ? 15000 : 30000;
+  const stamp = Math.floor((Number(timestamp) || Date.now()) / size) * size;
+  const last = state.candles[state.candles.length - 1];
+  if (!last || stamp > last[0]) {
+    const bar = [stamp, price, price, price, price, 0];
+    state.candles.push(bar);
+    state.liveBarTime = stamp;
+    if (!chart.count) {
+      chart.setData(state.candles, {
+        symbol: state.symbol,
+        intervalLabel: intervalLabel(),
+        name: state.name,
+        candles: state.candles,
+      });
+      hideMessage();
+      recomputeIndicators();
+    } else {
+      chart.updateLive([bar], price);
+    }
+    setStatus(`${state.candles.length} bars · ${intervalLabel()} · built from live ticks`);
+    return;
+  }
+  last[4] = price;
+  last[2] = Math.max(last[2], price);
+  last[3] = Math.min(last[3], price);
+  chart.updateLive([last], price);
+}
+
 function applySpotTick(tick) {
   if (!tick || state.replay) return;
   if (String(tick.symbol).toUpperCase() !== state.symbol) return;
@@ -3132,7 +3493,8 @@ function applySpotTick(tick) {
 
   state.spot = tick;
   state.livePrice = price;
-  syncLatestCandle(price, tick.timestamp);
+  if (SECOND_INTERVALS.has(state.interval)) appendSecondBar(price, tick.timestamp);
+  else syncLatestCandle(price, tick.timestamp);
   const previous = Number(tick.previousClose);
   if (Number.isFinite(previous)) {
     const previousChanged = previous !== state.livePrevClose;
@@ -3188,7 +3550,7 @@ function applyLiveTick(data) {
     if (previousChanged) renderDetails();
   }
   if (state.spot && Number.isFinite(state.livePrice)) {
-    syncLatestCandle(state.livePrice, state.spot.timestamp);
+    if (!SECOND_INTERVALS.has(state.interval)) syncLatestCandle(state.livePrice, state.spot.timestamp);
     chart.updateSpot(state.livePrice, Number(state.spot.timestamp) || null);
   }
   const lastTime = state.candles.length ? state.candles[state.candles.length - 1][0] : null;
@@ -3566,6 +3928,12 @@ function setupChartCallbacks() {
     state.renderStats = stats;
     renderStatus();
   };
+  chart.onChartShiftChange = (bars) => {
+    state.settings.chartShift = clampShift(bars);
+    const input = $('set-chart-shift');
+    if (input) input.value = String(state.settings.chartShift);
+    persistState();
+  };
   chart.onDrawingsChange = (drawings) => {
     const list = Array.isArray(drawings) ? drawings : [];
     const positions = list.filter(isPositionDrawing);
@@ -3641,6 +4009,7 @@ async function boot() {
   initFactory();
   setupChartCallbacks();
   setupSearch();
+  setupTimezoneMenu();
   setupPanel();
   setupEditor();
   setupKeyboard();
@@ -3659,6 +4028,24 @@ async function boot() {
   }
 
   await loadPersistedState();
+  // An old workspace can point at a symbol this build no longer carries (the
+  // removed Deriv synthetics, for example). Never boot into an empty chart.
+  const known = new Set((state.meta?.instruments || []).map((item) => item.symbol));
+  if (known.size && !known.has(state.symbol)) {
+    const fallback =
+      (state.meta.instruments || []).find((item) => item.symbol === DEFAULT_SYMBOL) ||
+      state.meta.instruments[0];
+    if (fallback) {
+      state.symbol = fallback.symbol;
+      state.name = fallback.name || fallback.symbol;
+      state.instrument = {
+        symbol: fallback.symbol,
+        name: fallback.name || fallback.symbol,
+        exchange: fallback.exchange || '',
+        type: fallback.category || fallback.type || '',
+      };
+    }
+  }
   applyPanelWidth(state.settings.panelWidth);
   if (!state.active.length) {
     for (const id of [VOLUME_INDICATOR_ID, 'builtin:sessions', 'builtin:liquidity']) {
@@ -3679,6 +4066,7 @@ async function boot() {
 
   chart.setOptions(chartOptionsFromSettings());
   chart.setChartShift(state.settings.chartShift);
+  chart.setTimezone(state.settings.timezone || null);
   $('symbol-input').value = state.symbol;
   updateSymbolHeader();
   renderIntervals();

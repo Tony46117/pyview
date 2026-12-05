@@ -36,6 +36,7 @@
           </div>
         </div>
 
+
         <div class="tv-menu-wrap">
           <button id="charttype-btn" class="tool-button" type="button" title="Chart type">
             <span id="charttype-label">Candles</span>
@@ -98,6 +99,11 @@
           <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1.5" /><path d="M15 4v16" /></svg>
         </button>
       </header>
+
+      <div class="timeframe-strip">
+        <span class="timeframe-strip-label">Timeframes</span>
+        <div id="timeframe-bar" class="timeframe-bar" aria-label="Favourite timeframes"></div>
+      </div>
 
       <main class="workspace">
         <aside class="draw-tools" id="draw-tools" role="toolbar" aria-label="Drawing tools">
@@ -168,7 +174,13 @@
             <span id="status" class="status">Connecting…</span>
             <span class="tv-bottom-sep"></span>
             <span id="tv-clock" class="tv-clock">—</span>
-            <span id="tv-tz" class="tv-tz">UTC</span>
+            <div class="tv-menu-wrap tv-tz-wrap">
+              <button id="tz-btn" class="tv-tz tv-tz-button" type="button" title="Timezone: UTC — click to change">
+                <span id="tv-tz">UTC</span>
+                <span class="caret">▾</span>
+              </button>
+              <div id="tz-menu" class="tv-menu tv-tz-menu" hidden></div>
+            </div>
           </div>
         </section>
 
@@ -409,13 +421,14 @@
             <input
               id="symbol-input"
               type="text"
-              placeholder="Search symbol — XAUUSD, EURUSD, BTC-USD"
+              placeholder="Search symbol — XAUUSD, EURUSD, SCOM.NR, COFFEE"
               autocomplete="off"
               spellcheck="false"
               aria-label="Symbol search"
             />
             <span class="tv-esc">ESC</span>
           </div>
+          <div id="search-categories" class="tv-search-cats"></div>
           <div id="search-results" class="tv-search-results"></div>
           <div class="tv-search-footer">Type a ticker and press Enter · Esc to close</div>
         </div>

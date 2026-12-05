@@ -8,14 +8,21 @@ this after changing those tables in app.py or deriv_feed.py:
 """
 
 import json
+import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app
-import deriv_feed
 
 config = {
     "instruments": [
-        {"symbol": symbol, "name": name, "exchange": exchange, "type": kind}
+        {
+            "symbol": symbol,
+            "name": name,
+            "exchange": exchange,
+            "type": kind,
+            "category": app.INSTRUMENT_CATEGORIES.get(symbol, ""),
+        }
         for symbol, name, exchange, kind in app.STATIC_INSTRUMENTS
     ],
     "aliases": app.SYMBOL_ALIASES,
@@ -26,8 +33,6 @@ config = {
         for key, spec in app.INTERVALS.items()
     },
     "ranges": app.RANGE_LABELS,
-    "deriv": deriv_feed.SYMBOLS,
-    "derivNames": deriv_feed.NAMES,
     "centres": app.CCY_CENTRES,
     "defaultSymbol": app.DEFAULT_SYMBOL,
 }

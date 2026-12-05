@@ -15,8 +15,8 @@
       "id": "e93f9179e8cc42599ceaab69d4e9cd69"
     }
   ],
-  "durable_objects": {
-    "bindings": [{ "name": "TAPE", "class_name": "SynthTape" }]
-  },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SynthTape"] }]
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["SynthTape"] },
+    { "tag": "v2", "deleted_classes": ["SynthTape"] }
+  ]
 }
