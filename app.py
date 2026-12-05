@@ -467,6 +467,9 @@ POPULAR_SYMBOLS = [
     "USDJPY",
     "USDKES",
     "BTC-USD",
+    "ETH-USD",
+    "SOL-USD",
+    "XRP-USD",
     "SPX",
     "AAPL",
     "NVDA",
@@ -1833,6 +1836,26 @@ def api_meta():
                 for s, n, ex, t in STATIC_INSTRUMENTS
                 if s in POPULAR_SYMBOLS
             ],
+            # The browser used to fall back to its bundled catalog here; send
+            # the whole list so every pair (all crypto, NSE, futures) is in the
+            # picker and can be grouped into categories.
+            "instruments": [
+                {
+                    "symbol": s,
+                    "name": n,
+                    "exchange": ex,
+                    "type": t,
+                    "category": INSTRUMENT_CATEGORIES.get(s, ""),
+                }
+                for s, n, ex, t in STATIC_INSTRUMENTS
+            ],
+            "categories": list(
+                dict.fromkeys(
+                    INSTRUMENT_CATEGORIES.get(s, "")
+                    for s, _n, _ex, _t in STATIC_INSTRUMENTS
+                    if INSTRUMENT_CATEGORIES.get(s)
+                )
+            ),
         }
     )
 
