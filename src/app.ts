@@ -1,5 +1,6 @@
 import { Chart } from './chart';
 import { BUILTIN_INDICATORS, INDICATOR_TEMPLATE, runIndicator } from './indicators';
+import { POPULAR_INSTRUMENTS, lookupInstrument, searchInstruments } from './instruments';
 import { initFactory } from './factory';
 import * as ta from './ta';
 
@@ -20,8 +21,61 @@ const CHART_TYPE_LABELS = {
 };
 const HISTORY_CACHE_LIMIT = 40;
 const OVERVIEW_CACHE_TTL = 300000;
+const MAX_DRAWINGS_PER_BUCKET = 400;
+const MAX_DRAWING_BUCKETS = 120;
+const DRAWING_TYPES = new Set([
+  'trendline',
+  'hline',
+  'rect',
+  'fib',
+  'measure',
+  'longpos',
+  'shortpos',
+  'frvp',
+]);
+const POSITION_DRAWING_TYPES = new Set(['longpos', 'shortpos']);
+const DRAWING_KEY_RE = /^[A-Za-z0-9.^=\-]{1,24}\|[A-Za-z0-9*]{1,6}$/;
 
 const RANGE_PREFERENCE = ['6mo', '1mo', '3mo', '1y', '5d', '1d', '2y', '5y', 'ytd', 'max'];
+const RANGE_LABELS = {
+  '1d': '1D',
+  '5d': '5D',
+  '1mo': '1M',
+  '3mo': '3M',
+  '6mo': '6M',
+  ytd: 'YTD',
+  '1y': '1Y',
+  '2y': '2Y',
+  '5y': '5Y',
+  max: 'All',
+};
+// Mirrors the data service so the toolbar, symbol list and chart still work
+// while /api/meta is slow or the backend is restarting.
+const FALLBACK_INTERVALS = [
+  { id: '1m', label: '1m', ranges: ['1d', '5d'] },
+  { id: '5m', label: '5m', ranges: ['1d', '5d', '1mo', '3mo'] },
+  { id: '15m', label: '15m', ranges: ['1d', '5d', '1mo', '3mo'] },
+  { id: '30m', label: '30m', ranges: ['1d', '5d', '1mo', '3mo'] },
+  { id: '1h', label: '1h', ranges: ['1d', '5d', '1mo', '3mo'] },
+  { id: '1d', label: '1D', ranges: ['1d', '5d', '1mo', '3mo', '6mo', 'ytd', '1y', '2y', '5y', 'max'] },
+  { id: '1wk', label: '1W', ranges: ['3mo', '6mo', 'ytd', '1y', '2y', '5y', 'max'] },
+  { id: '1mo', label: '1M', ranges: ['1y', '2y', '5y', 'max'] },
+];
+const OFFLINE_META_MESSAGE = 'Data service unreachable — the built-in symbol list still works.';
+
+function fallbackMeta() {
+  return {
+    defaultSymbol: DEFAULT_SYMBOL,
+    defaultInterval: '1d',
+    defaultRange: '6mo',
+    intervals: FALLBACK_INTERVALS.map((spec) => ({
+      id: spec.id,
+      label: spec.label,
+      ranges: spec.ranges.map((id) => ({ id, label: RANGE_LABELS[id] || id })),
+    })),
+    popular: POPULAR_INSTRUMENTS,
+  };
+}
 const SYMBOL_RE = /^[A-Za-z0-9.^=\-]{1,24}$/;
 const INTRADAY = new Set(['1m', '5m', '15m', '30m', '1h']);
 const MAX_DATA_ROWS = 150;
@@ -108,6 +162,10 @@ const state = {
   searchResults: [],
   searchIndex: -1,
   searchTimer: null,
+  searchToken: 0,
+  metaOffline: false,
+  metaRetry: null,
+  chartDrawingKey: null,
   editingId: null,
   // Legacy workspaces stored volume as a chart setting; it is migrated into
   // the indicator list the first time such a workspace is loaded.
@@ -188,8 +246,83 @@ function rangeLabel() {
   );
 }
 
+const isPositionDrawing = (drawing) => Boolean(drawing) && POSITION_DRAWING_TYPES.has(drawing.type);
+
 function drawingKey() {
   return `${state.symbol}|${state.interval}`;
+}
+
+// Positions are trades, not timeframe annotations: they are stored once per
+// symbol (the `*` bucket) and drawn on every interval at the same timestamps.
+function sharedDrawingKey() {
+  return `${state.symbol}|*`;
+}
+
+function drawingBucket(key) {
+  const bucket = state.drawings[key];
+  return Array.isArray(bucket) ? bucket : [];
+}
+
+/**
+ * Positions plus anything drawn on the current interval, by id. Positions are
+ * symbol-wide, so every saved copy is included no matter which timeframe
+ * bucket it was written to by an older build. Non-position drawings stay
+ * scoped to the interval they were drawn on.
+ */
+function drawingsForCurrent() {
+  const out = [];
+  const ids = new Set();
+  for (const [key, list] of Object.entries(state.drawings)) {
+    if (!Array.isArray(list) || key.split('|')[0] !== state.symbol) continue;
+    const current = key === drawingKey();
+    for (const drawing of list) {
+      if (!drawing || ids.has(drawing.id)) continue;
+      const position = isPositionDrawing(drawing);
+      if (!position && !current) continue;
+      // A position saved by an older build has no timestamp yet. Its bar index
+      // is only meaningful on the interval it was stored under, so it must not
+      // adopt a candle from another interval's data (that would permanently
+      // capture the wrong time). It appears everywhere once its own interval
+      // has loaded it and stamped it.
+      if (position && !current && !Number.isFinite(drawing.p1?.time)) continue;
+      ids.add(drawing.id);
+      out.push(drawing);
+    }
+  }
+  return out;
+}
+
+function syncChartDrawings() {
+  chart.setDrawings(drawingsForCurrent());
+}
+
+// A position saved by an older build sits in a per-interval bucket. Once it is
+// loaded (so it can adopt its candle timestamp), consolidate every copy into
+// the shared bucket and drop the per-interval duplicates.
+function adoptSharedPositions() {
+  const sharedKey = sharedDrawingKey();
+  const shared = drawingBucket(sharedKey).slice();
+  const ids = new Set(shared.map((drawing) => drawing.id));
+  let changed = false;
+  for (const key of Object.keys(state.drawings)) {
+    if (key === sharedKey || key.split('|')[0] !== state.symbol) continue;
+    const list = Array.isArray(state.drawings[key]) ? state.drawings[key] : [];
+    const positions = list.filter(isPositionDrawing).filter((drawing) => Number.isFinite(drawing.p1?.time));
+    if (!positions.length) continue;
+    for (const drawing of positions) {
+      if (ids.has(drawing.id)) continue;
+      ids.add(drawing.id);
+      shared.push(drawing);
+    }
+    const rest = list.filter((drawing) => !positions.includes(drawing));
+    if (rest.length) state.drawings[key] = rest;
+    else delete state.drawings[key];
+    changed = true;
+  }
+  if (!changed) return;
+  state.drawings[sharedKey] = shared;
+  syncChartDrawings();
+  saveDrawings();
 }
 
 let statusPaintedAt = 0;
@@ -228,16 +361,26 @@ function setLoading(loading) {
   else if ($('chart-message').textContent === 'Loading chart…') hideMessage();
 }
 
-async function fetchJSON(url) {
-  const response = await fetch(url);
-  let payload = null;
+async function fetchJSON(url, { timeout = 20000 } = {}) {
+  // A stalled backend must not leave the chart on "Loading chart…" forever.
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeout) : null;
   try {
-    payload = await response.json();
-  } catch {
-    payload = null;
+    const response = await fetch(url, controller ? { signal: controller.signal } : undefined);
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (!response.ok) throw new Error(payload?.error || `Request failed (${response.status})`);
+    return payload;
+  } catch (error) {
+    if (error && error.name === 'AbortError') throw new Error('Request timed out');
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  if (!response.ok) throw new Error(payload?.error || `Request failed (${response.status})`);
-  return payload;
 }
 
 function downloadBlob(content, filename, type) {
@@ -268,6 +411,91 @@ const isHexColor = (value) => typeof value === 'string' && /^#[0-9a-f]{6}$/i.tes
 function readLocalSnapshot() {
   const snapshot = parseStored(SNAPSHOT_KEY);
   return snapshot && typeof snapshot === 'object' ? snapshot : null;
+}
+
+/* ------------------------------------------------- drawing sanitisation */
+// A workspace comes from localStorage or the API and is edited by the user; a
+// malformed object (older build, hand-edited JSON, interrupted write) must not
+// be able to crash the renderer, so every stored drawing is rebuilt from the
+// fields the chart understands.
+
+const finiteOrNull = (value) => {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+};
+
+function sanitizePoint(point) {
+  if (!point || typeof point !== 'object') return null;
+  const index = finiteOrNull(point.index);
+  const price = finiteOrNull(point.price);
+  if (index === null || price === null) return null;
+  if (Math.abs(index) > 1e6 || Math.abs(price) > 1e12) return null;
+  const time = finiteOrNull(point.time);
+  const clean: { index: number; price: number; time?: number } = { index, price };
+  if (time !== null && Math.abs(time) < 1e15) clean.time = time;
+  return clean;
+}
+
+function sanitizeDrawing(drawing) {
+  if (!drawing || typeof drawing !== 'object') return null;
+  if (!DRAWING_TYPES.has(drawing.type)) return null;
+  const p1 = sanitizePoint(drawing.p1);
+  if (!p1) return null;
+  const p2 = drawing.p2 ? sanitizePoint(drawing.p2) : null;
+  const id =
+    typeof drawing.id === 'string' && drawing.id.length <= 80 ? drawing.id : `drawing-${uid()}`;
+  const clean: Record<string, unknown> = { id, type: drawing.type, p1 };
+  if (p2) clean.p2 = p2;
+  if (drawing.levels && typeof drawing.levels === 'object') {
+    const entry = finiteOrNull(drawing.levels.entry);
+    const stop = finiteOrNull(drawing.levels.stop);
+    const target = finiteOrNull(drawing.levels.target);
+    if (entry !== null && stop !== null && target !== null) {
+      clean.levels = { entry, stop, target };
+    }
+  }
+  if (drawing.settings && typeof drawing.settings === 'object') {
+    const settings: Record<string, number | boolean> = {};
+    for (const key of [
+      'accountSize',
+      'riskPercent',
+      'lotSize',
+      'leverage',
+      'qtyPrecision',
+      'rows',
+      'valueArea',
+    ]) {
+      const value = finiteOrNull(drawing.settings[key]);
+      if (value !== null) settings[key] = value;
+    }
+    if (typeof drawing.settings.showLevels === 'boolean') {
+      settings.showLevels = drawing.settings.showLevels;
+    }
+    if (Object.keys(settings).length) clean.settings = settings;
+  }
+  return clean;
+}
+
+function sanitizeDrawings(raw) {
+  const out: Record<string, unknown[]> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  let buckets = 0;
+  for (const [key, list] of Object.entries(raw)) {
+    if (!DRAWING_KEY_RE.test(key) || !Array.isArray(list)) continue;
+    buckets += 1;
+    if (buckets > MAX_DRAWING_BUCKETS) break;
+    const clean = [];
+    const ids = new Set();
+    for (const drawing of list) {
+      if (clean.length >= MAX_DRAWINGS_PER_BUCKET) break;
+      const item = sanitizeDrawing(drawing);
+      if (!item || ids.has(item.id)) continue;
+      ids.add(item.id);
+      clean.push(item);
+    }
+    if (clean.length) out[key] = clean;
+  }
+  return out;
 }
 
 function applySnapshot(snapshot) {
@@ -397,7 +625,7 @@ function applySnapshot(snapshot) {
     state.customs = snapshot.customs.filter((item) => item && item.id && typeof item.code === 'string');
   }
   if (snapshot.drawings && typeof snapshot.drawings === 'object' && !Array.isArray(snapshot.drawings)) {
-    state.drawings = snapshot.drawings;
+    state.drawings = sanitizeDrawings(snapshot.drawings);
   }
   // Saved zoom, scroll and price scale per symbol/interval, so a refresh opens
   // the chart exactly where it was left.
@@ -521,6 +749,10 @@ function applyHistory(data, { preserveView = false, fromCache = false } = {}) {
   state.liveBarTime = data.candles.length ? data.candles[data.candles.length - 1][0] : null;
   const key = drawingKey();
   suppressViewCapture = true;
+  // A different symbol or interval means different bars: detach the outgoing
+  // drawings before the new series lands, then attach the right bucket.
+  const setKey = `${state.symbol}|${state.interval}`;
+  if (state.chartDrawingKey !== setKey) chart.setDrawings([]);
   chart.setData(
     data.candles,
     {
@@ -532,7 +764,6 @@ function applyHistory(data, { preserveView = false, fromCache = false } = {}) {
     },
     { preserveView },
   );
-  chart.setDrawings(state.drawings[key] || []);
   // Restore this chart's saved zoom and price scale the first time it is shown
   // after a load; later live refreshes keep whatever the user is looking at.
   if (state.views[key] && state.viewRestoredKey !== key) {
@@ -541,6 +772,9 @@ function applyHistory(data, { preserveView = false, fromCache = false } = {}) {
   }
   suppressViewCapture = false;
   lastViewSerialized = JSON.stringify(chart.getViewState());
+  state.chartDrawingKey = setKey;
+  chart.setDrawings(drawingsForCurrent());
+  adoptSharedPositions();
   recomputeIndicators();
   renderQuote();
   renderSummary();
@@ -799,11 +1033,11 @@ function renderDetails() {
   if (summary) {
     const bias = summary.bias || 'neutral';
     $('detail-technicals').innerHTML = `
-      <div style="font-size:10px;color:#787b86">${summary.buys} buy · ${summary.sells} sell · ${summary.neutrals} neutral</div>
+      <div class="tv-signal-note">${summary.buys} buy · ${summary.sells} sell · ${summary.neutrals} neutral</div>
       <span class="tv-tech-chip ${bias}">${escapeHtml(summary.label)}</span>
       <button class="tv-tech-link" type="button" data-tech-tab="summary">More</button>`;
   } else {
-    $('detail-technicals').innerHTML = '<span style="color:#787b86;font-size:10.5px">Load data to run technicals.</span>';
+    $('detail-technicals').innerHTML = '<span class="tv-tech-empty">Load data to run technicals.</span>';
   }
 }
 
@@ -959,7 +1193,7 @@ function applyReplayFrame() {
     },
     { preserveView: false },
   );
-  chart.setDrawings(state.drawings[drawingKey()] || []);
+  chart.setDrawings(drawingsForCurrent());
   recomputeIndicators();
   renderQuote();
   renderSummary();
@@ -1007,7 +1241,7 @@ function endReplay(restore = true) {
     },
     { preserveView: false },
   );
-  chart.setDrawings(state.drawings[drawingKey()] || []);
+  chart.setDrawings(drawingsForCurrent());
   recomputeIndicators();
   renderQuote();
   renderSummary();
@@ -1055,28 +1289,28 @@ function updateHistoryButtons() {
   $('redo-btn').disabled = !state.redoStack.length;
 }
 
+function restoreDrawingBucket(key, list) {
+  state.applyingHistory = true;
+  if (Array.isArray(list) && list.length) state.drawings[key] = list;
+  else delete state.drawings[key];
+  state.applyingHistory = false;
+  if (key === drawingKey() || key === sharedDrawingKey()) syncChartDrawings();
+  saveDrawings();
+  updateHistoryButtons();
+}
+
 function undoDrawing() {
   const entry = state.undoStack.pop();
   if (!entry) return;
   state.redoStack.push({ key: entry.key, list: state.drawings[entry.key] || [] });
-  state.applyingHistory = true;
-  state.drawings[entry.key] = entry.list;
-  if (entry.key === drawingKey()) chart.setDrawings(entry.list);
-  state.applyingHistory = false;
-  saveDrawings();
-  updateHistoryButtons();
+  restoreDrawingBucket(entry.key, entry.list);
 }
 
 function redoDrawing() {
   const entry = state.redoStack.pop();
   if (!entry) return;
   state.undoStack.push({ key: entry.key, list: state.drawings[entry.key] || [] });
-  state.applyingHistory = true;
-  state.drawings[entry.key] = entry.list;
-  if (entry.key === drawingKey()) chart.setDrawings(entry.list);
-  state.applyingHistory = false;
-  saveDrawings();
-  updateHistoryButtons();
+  restoreDrawingBucket(entry.key, entry.list);
 }
 
 /* ---------------------------------------------------------------- toolbar */
@@ -2306,21 +2540,35 @@ function pickEnterResult() {
 }
 
 function showPopular() {
-  state.searchResults = (state.meta?.popular || []).map((item) => ({ ...item, type: item.type || '' }));
+  state.searchToken += 1;
+  state.searchResults = POPULAR_INSTRUMENTS.map((item) => ({ ...item }));
   state.searchIndex = -1;
   renderSearchResults(state.searchResults, 'Popular symbols');
 }
 
 async function runSearch(query) {
+  // The built-in catalog answers immediately and stays available offline; the
+  // backend search only adds instruments the catalog does not ship with.
+  const local = searchInstruments(query);
+  const token = ++state.searchToken;
+  state.searchResults = local;
+  state.searchIndex = -1;
+  renderSearchResults(local, `No matches for “${query}”`);
   try {
     const payload = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}`);
-    if ($('symbol-input').value.trim() !== query) return;
-    state.searchResults = payload.results || [];
+    if (token !== state.searchToken || $('symbol-input').value.trim() !== query) return;
+    const merged = [...local];
+    const seen = new Set(local.map((item) => item.symbol));
+    for (const result of payload.results || []) {
+      if (!result || !result.symbol || seen.has(String(result.symbol).toUpperCase())) continue;
+      seen.add(String(result.symbol).toUpperCase());
+      merged.push(result);
+    }
+    state.searchResults = merged;
     state.searchIndex = -1;
-    renderSearchResults(state.searchResults, `No matches for “${query}”`);
+    renderSearchResults(merged, `No matches for “${query}”`);
   } catch {
-    state.searchResults = [];
-    renderSearchResults([], 'Search unavailable');
+    /* the catalog already answered, so a dead backend changes nothing */
   }
 }
 
@@ -2413,8 +2661,16 @@ function submitTypedSymbol() {
 }
 
 function chooseSymbol(result) {
+  if (!result || !result.symbol) return;
+  const symbol = String(result.symbol).toUpperCase();
+  // Results can come from the remote search feed; only open a ticker the rest
+  // of the app (and the data API) can actually address.
+  if (!SYMBOL_RE.test(symbol)) {
+    showMessage('Enter a valid ticker symbol, e.g. AAPL, BTC-USD or ^GSPC.', true);
+    return;
+  }
   if (state.replay) endReplay(false);
-  state.symbol = String(result.symbol).toUpperCase();
+  state.symbol = symbol;
   state.name = result.name || state.symbol;
   state.instrument = {
     symbol: state.symbol,
@@ -2725,11 +2981,7 @@ function renderWatchlist() {
     }
     item.append(main, price, change, remove);
     item.addEventListener('click', () => {
-      const result = state.meta?.popular.find((entry) => entry.symbol === symbol) || {
-        symbol,
-        name: symbol,
-      };
-      chooseSymbol(result);
+      chooseSymbol(lookupInstrument(symbol) || { symbol, name: symbol });
     });
     list.appendChild(item);
   }
@@ -3315,14 +3567,37 @@ function setupChartCallbacks() {
     renderStatus();
   };
   chart.onDrawingsChange = (drawings) => {
-    const key = drawingKey();
-    const previous = state.drawings[key] || [];
-    if (!state.applyingHistory && JSON.stringify(previous) !== JSON.stringify(drawings)) {
-      state.undoStack.push({ key, list: previous });
+    const list = Array.isArray(drawings) ? drawings : [];
+    const positions = list.filter(isPositionDrawing);
+    const locals = list.filter((drawing) => drawing && !isPositionDrawing(drawing));
+    const sharedKey = sharedDrawingKey();
+    const localKey = drawingKey();
+    const previousShared = drawingBucket(sharedKey);
+    const previousLocal = drawingBucket(localKey);
+    const sharedChanged = JSON.stringify(previousShared) !== JSON.stringify(positions);
+    const localChanged = JSON.stringify(previousLocal) !== JSON.stringify(locals);
+    if (!state.applyingHistory && (sharedChanged || localChanged)) {
+      const entry = sharedChanged
+        ? { key: sharedKey, list: previousShared }
+        : { key: localKey, list: previousLocal };
+      state.undoStack.push(entry);
       if (state.undoStack.length > 40) state.undoStack.shift();
       state.redoStack = [];
     }
-    state.drawings[key] = drawings;
+    if (positions.length) state.drawings[sharedKey] = positions;
+    else delete state.drawings[sharedKey];
+    // One copy of a position is enough: strip the per-interval duplicates an
+    // older workspace may still hold, so the same trade cannot be saved twice.
+    for (const key of Object.keys(state.drawings)) {
+      if (key === sharedKey || key.split('|')[0] !== state.symbol) continue;
+      const list = state.drawings[key];
+      if (!Array.isArray(list)) continue;
+      const rest = list.filter((drawing) => !isPositionDrawing(drawing));
+      if (rest.length) state.drawings[key] = rest;
+      else delete state.drawings[key];
+    }
+    if (locals.length) state.drawings[localKey] = locals;
+    else delete state.drawings[localKey];
     saveDrawings();
     renderObjectList();
     updateHistoryButtons();
@@ -3374,10 +3649,13 @@ async function boot() {
 
   try {
     state.meta = await fetchJSON('/api/meta');
-  } catch (error) {
-    showMessage(`Cannot reach the server: ${error.message}`, true);
-    setStatus('Offline');
-    return;
+  } catch {
+    // Never leave the app dead on the loading screen: the interval toolbar,
+    // watchlist and symbol search all know their defaults locally.
+    state.meta = fallbackMeta();
+    state.metaOffline = true;
+    showMessage(OFFLINE_META_MESSAGE, true);
+    setStatus('Offline · retrying');
   }
 
   await loadPersistedState();
@@ -3427,6 +3705,42 @@ async function boot() {
 
   await loadData();
   fetchQuotes();
+  if (state.metaOffline) retryMeta();
+}
+
+/** Poll for the data service after a failed first look, then resync the UI. */
+async function retryMeta(attempt = 0) {
+  clearTimeout(state.metaRetry);
+  try {
+    const meta = await fetchJSON('/api/meta');
+    if (!meta || !Array.isArray(meta.intervals) || !meta.intervals.length) {
+      throw new Error('Invalid server metadata');
+    }
+    state.meta = meta;
+    state.metaOffline = false;
+    if (!meta.intervals.some((item) => item.id === state.interval)) {
+      const preferred = meta.intervals.find((item) => item.id === meta.defaultInterval);
+      state.interval = preferred ? preferred.id : meta.intervals[0].id;
+    }
+    const spec = meta.intervals.find((item) => item.id === state.interval);
+    if (spec && !spec.ranges.some((item) => item.id === state.range)) {
+      state.range = preferredRange(spec);
+    }
+    renderIntervals();
+    renderRanges();
+    if ($('chart-message').textContent === OFFLINE_META_MESSAGE) hideMessage();
+    setStatus('Connected');
+    if (!state.candles.length) loadData();
+    return;
+  } catch {
+    state.metaOffline = true;
+  }
+  if (attempt < 20) {
+    state.metaRetry = setTimeout(
+      () => retryMeta(attempt + 1),
+      Math.min(30000, 2000 + attempt * 1000),
+    );
+  }
 }
 
 function setupEditorDefaults() {

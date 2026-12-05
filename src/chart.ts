@@ -45,6 +45,7 @@ const POSITION_DEFAULTS = {
 // edge: it starts at the entry bar and spans this many bars until its right edge
 // is dragged. TradingView's tool behaves the same way.
 const POSITION_BARS = 24;
+const POSITION_TYPES = new Set(['longpos', 'shortpos']);
 
 // Every drawing carries its own look. The object settings dialog stores the
 // overrides under `settings`, so any line, box or Fibonacci object can be
@@ -203,6 +204,7 @@ export class Chart {
     this.legendHits = [];
     this.onLegendClick = null;
     this.profileCache = new WeakMap();
+    this.outcomeCache = new WeakMap();
     this.width = 10;
     this.height = 10;
     this.count = 0;
@@ -216,6 +218,7 @@ export class Chart {
     this.frame = null;
     this.labelCache = new Map();
     this.heikin = null;
+    this.barStepCache = null;
 
     this.onRenderStats = null;
     this.onDrawingsChange = null;
@@ -275,6 +278,7 @@ export class Chart {
     this.labelCache.clear();
     this.heikin = null;
     this.lastPrice = null;
+    this.barStepCache = null;
 
     if (preserveView && previous > 0) {
       const added = total - previous;
@@ -283,6 +287,9 @@ export class Chart {
       this.autoView();
       this.manualScale = null;
     }
+    // The new series has different bar indices: put every drawing back on the
+    // candle it was created on before anything paints it.
+    this.syncDrawingAnchors();
     this.invalidate();
   }
 
@@ -389,6 +396,9 @@ export class Chart {
 
   setDrawings(list) {
     this.drawings = Array.isArray(list) ? list.filter(Boolean) : [];
+    // Drawings arrive anchored to timestamps; resolve them against this data
+    // set so a timeframe or range switch cannot slide them onto other bars.
+    this.syncDrawingAnchors();
     // A live-data refresh re-sends the same list; keeping the selection means
     // the position you just placed does not drop its handles every minute.
     if (this.selectedId && !this.drawings.some((item) => item.id === this.selectedId)) {
@@ -1597,12 +1607,12 @@ export class Chart {
     const style = drawingStyle(drawing);
     // Selection keeps the object's own colour and shows grips, so a line never
     // turns invisible against a light chart background when it is tapped.
-    const colour = style.color;
+    const colour = selected ? '#ffffff' : style.color;
     const handleColour = this.ui.strong;
-    const x1 = xOf(drawing.p1.index);
+    const x1 = xOf(this.anchorIndex(drawing.p1));
     const y1 = toY(drawing.p1.price);
     const p2 = drawing.p2 || drawing.p1;
-    const x2 = xOf(p2.index);
+    const x2 = xOf(this.anchorIndex(p2));
     const y2 = toY(p2.price);
     ctx.lineWidth = selected ? style.width + 0.6 : style.width;
     ctx.strokeStyle = colour;
@@ -1645,7 +1655,7 @@ export class Chart {
       if (drawing.type === 'measure') {
         const diff = p2.price - drawing.p1.price;
         const pct = drawing.p1.price ? (diff / drawing.p1.price) * 100 : 0;
-        const bars = Math.round(p2.index - drawing.p1.index);
+        const bars = Math.round(this.anchorIndex(p2) - this.anchorIndex(drawing.p1));
         const sign = diff >= 0 ? '+' : '';
         const lines = [
           `${sign}${this.priceLabel(diff)} (${sign}${pct.toFixed(2)}%)`,
@@ -1676,7 +1686,7 @@ export class Chart {
     if (drawing.type === 'longpos' || drawing.type === 'shortpos') {
       const metrics = this.positionMetrics(drawing);
       if (!metrics) return;
-      const { levels, long, settings } = metrics;
+      const { levels, long, qty, rr, pnl, pnlAt, settings, outcome } = metrics;
       const entryY = toY(levels.entry);
       const stopY = toY(levels.stop);
       const targetY = toY(levels.target);
@@ -1696,26 +1706,23 @@ export class Chart {
       const down = typeof settings.lossColor === 'string' ? settings.lossColor : this.options.downColor;
       const entryColour = typeof settings.entryColor === 'string' ? settings.entryColor : this.ui.strong;
       const showLabels = settings.showLabels !== false;
-      // The zone the trade is moving into darkens with progress, and the slice
-      // price has already travelled is darker still, so the fill shows where
-      // the trade sits between entry and its target or stop at a glance.
-      const mark = Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry;
-      const markY = clamp(toY(mark), Math.min(rewardTop, riskTop), Math.max(rewardBottom, riskBottom));
-      const rewardSpan = Math.abs(levels.target - levels.entry) || 1;
-      const riskSpan = Math.abs(levels.stop - levels.entry) || 1;
-      const move = (mark - levels.entry) * (long ? 1 : -1);
-      const rewardProgress = clamp(move / rewardSpan, 0, 1);
-      const riskProgress = clamp(-move / riskSpan, 0, 1);
+      // Where the trade actually ended: the coloured boxes stop on the bar that
+      // took the target or the stop, and the rest of the projection is left as
+      // a faint "what could have been" area, exactly like a closed position.
+      const hitX = outcome ? clamp(geom.xOf(outcome.index), left, right) : right;
+      const liveX = Math.max(left, hitX);
 
       ctx.save();
-      ctx.fillStyle = withAlpha(up, 0.12 + 0.14 * rewardProgress);
-      ctx.fillRect(left, rewardTop, right - left, Math.max(1, rewardBottom - rewardTop));
-      ctx.fillStyle = withAlpha(down, 0.12 + 0.14 * riskProgress);
-      ctx.fillRect(left, riskTop, right - left, Math.max(1, riskBottom - riskTop));
-      if (Math.abs(markY - entryY) >= 1) {
-        ctx.fillStyle = withAlpha(move >= 0 ? up : down, 0.16 + 0.22 * Math.max(rewardProgress, riskProgress));
-        ctx.fillRect(left, Math.min(entryY, markY), right - left, Math.abs(markY - entryY));
+      ctx.fillStyle = withAlpha(up, 0.16);
+      ctx.fillRect(left, rewardTop, liveX - left, Math.max(1, rewardBottom - rewardTop));
+      ctx.fillStyle = withAlpha(down, 0.16);
+      ctx.fillRect(left, riskTop, liveX - left, Math.max(1, riskBottom - riskTop));
+      if (outcome && liveX < right) {
+        ctx.fillStyle = 'rgba(120, 123, 134, 0.07)';
+        ctx.fillRect(liveX, rewardTop, right - liveX, Math.max(1, rewardBottom - rewardTop));
+        ctx.fillRect(liveX, riskTop, right - liveX, Math.max(1, riskBottom - riskTop));
       }
+      ctx.setLineDash([5, 4]);
       ctx.lineWidth = clamp(Number(settings.lineWidth) || 1, 0.5, 8);
       const flat = (y, colour) => {
         ctx.strokeStyle = colour;
@@ -1729,6 +1736,46 @@ export class Chart {
       flat(stopY, down);
       flat(entryY, entryColour);
 
+      ctx.font = '10px ui-sans-serif, system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const percentOf = (value) => `${(((value - levels.entry) / levels.entry) * 100).toFixed(2)}%`;
+      const money = (value) => numberFormat(2).format(Math.abs(value));
+      const available = geom.layout.plotRight - geom.layout.plotLeft - 12;
+      for (const [name, value, colour] of [
+        ['Target', levels.target, up],
+        ['Stop', levels.stop, down],
+      ]) {
+        const y = toY(value);
+        const gain = pnlAt(value);
+        const full = `${name} ${this.priceLabel(value)} (${percentOf(value)}) ${gain >= 0 ? '+' : '-'}${money(gain)}`;
+        // Drop the money, then the percentage, before the label can run off a
+        // narrow phone chart and get clipped at the left edge.
+        let text = full;
+        if (ctx.measureText(text).width > available) text = `${name} ${this.priceLabel(value)} (${percentOf(value)})`;
+        if (ctx.measureText(text).width > available) text = `${name} ${this.priceLabel(value)}`;
+        const width = Math.min(available + 4, ctx.measureText(text).width + 10);
+        const tagX = Math.max(geom.layout.plotLeft + 2, right - width);
+        ctx.fillStyle = 'rgba(19, 23, 34, 0.9)';
+        ctx.fillRect(tagX, y - 8, width, 16);
+        ctx.fillStyle = colour;
+        ctx.fillText(text, tagX + 5, y);
+      }
+
+      const qtyDigits = clamp(Math.round(Number(settings.qtyPrecision) || 0), 0, 6);
+      const qtyText = numberFormat(qtyDigits).format(qty);
+      const caption = `${long ? 'Long' : 'Short'} · Qty ${qtyText} · 1:${rr.toFixed(2)}`;
+      // A finished trade reports its realised result instead of a live PnL
+      // that could drift after the target or stop was already filled.
+      const settled = outcome ? pnlAt(outcome.price) : null;
+      const live = outcome ? (outcome.hit === 'target' ? up : down) : pnl >= 0 ? up : down;
+      const liveText = outcome
+        ? `${outcome.hit === 'target' ? 'TP' : 'SL'} hit · ${settled >= 0 ? '+' : '-'}${money(settled)} (${percentOf(outcome.price)})`
+        : `${pnl >= 0 ? '+' : '-'}${money(pnl)} (${percentOf(Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry)})`;
+      ctx.textAlign = 'left';
+      // The caption sits inside the box under the target line, so it never
+      // lands on top of the target/stop labels, and it stays inside the plot
+      // even when the entry bar is off screen on a phone.
       const boxTop = Math.min(rewardTop, riskTop);
       const boxBottom = Math.max(rewardBottom, riskBottom);
       // A position shows one small badge instead of a stack of value labels:
@@ -1752,6 +1799,38 @@ export class Chart {
         ctx.fillStyle = progress >= 0 ? up : down;
         ctx.fillText(text, tagX + 5, tagY);
         ctx.font = '10px ui-sans-serif, system-ui, -apple-system, sans-serif';
+      }
+
+      // The bar that filled the trade is marked with a vertical line and a
+      // TP/SL badge at its level, so the result is visible at a glance.
+      if (outcome) {
+        const hitY = toY(outcome.price);
+        const colour = outcome.hit === 'target' ? up : down;
+        ctx.strokeStyle = colour;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(Math.round(hitX) + 0.5, boxTop);
+        ctx.lineTo(Math.round(hitX) + 0.5, boxBottom);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(hitX, hitY, 3.6, 0, Math.PI * 2);
+        ctx.fillStyle = colour;
+        ctx.fill();
+        const badge = outcome.hit === 'target' ? 'TP' : 'SL';
+        ctx.font = '9px ui-sans-serif, system-ui, -apple-system, sans-serif';
+        const badgeWidth = ctx.measureText(badge).width + 8;
+        const badgeX = clamp(hitX + 6, geom.layout.plotLeft + 2, geom.layout.plotRight - badgeWidth - 2);
+        ctx.fillStyle = 'rgba(19, 23, 34, 0.92)';
+        ctx.fillRect(badgeX, hitY - 7, badgeWidth, 14);
+        ctx.font = '9px ui-sans-serif, system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = colour;
+        ctx.fillText(badge, badgeX + 4, hitY);
+        ctx.font = '10px ui-sans-serif, system-ui, -apple-system, sans-serif';
+        ctx.fillStyle = this.ui.strong;
       }
 
       // Handles once selected: a bar on the left edge slides the trade through
@@ -1927,8 +2006,10 @@ export class Chart {
   volumeProfile(drawing) {
     if (!this.count) return null;
     const other = drawing.p2 || drawing.p1;
-    const first = Math.round(Math.min(drawing.p1.index, other.index));
-    const last = Math.round(Math.max(drawing.p1.index, other.index));
+    const start = this.anchorIndex(drawing.p1);
+    const finish = this.anchorIndex(other);
+    const first = Math.round(Math.min(start, finish));
+    const last = Math.round(Math.max(start, finish));
     const from = clamp(first, 0, this.count - 1);
     const to = clamp(last, 0, this.count - 1);
     if (to - from < 1) return null;
@@ -2007,10 +2088,129 @@ export class Chart {
     const geom = this.geom;
     if (!geom) return null;
     const index = geom.offset + ((x - geom.layout.plotLeft) / geom.layout.usableWidth) * geom.count - 0.5;
+    const clamped = clamp(index, -20, this.count + 20);
     return {
-      index: clamp(index, -20, this.count + 20),
+      index: clamped,
+      // The timestamp is the durable anchor: `index` is only a cache of it for
+      // the data set that is currently loaded.
+      time: this.timeAt(clamped),
       price: geom.toPrice(y),
     };
+  }
+
+  /* ---------------------------------------------- time-anchored drawings */
+
+  /** Median spacing between bars, used to place anchors outside the data. */
+  barStepMs() {
+    if (this.barStepCache) return this.barStepCache;
+    const diffs = [];
+    const from = Math.max(1, this.count - 60);
+    for (let i = from; i < this.count; i++) {
+      const diff = this.times[i] - this.times[i - 1];
+      if (diff > 0) diffs.push(diff);
+    }
+    diffs.sort((a, b) => a - b);
+    this.barStepCache = diffs.length ? diffs[Math.floor(diffs.length / 2)] : 60000;
+    return this.barStepCache;
+  }
+
+  /**
+   * Fractional bar index for a timestamp. A time inside the loaded range lands
+   * between the two surrounding bars; a time before the first bar (or after the
+   * last) extrapolates so the object stays off-screen instead of piling up on
+   * the edge of a shorter timeframe.
+   */
+  indexForTime(time) {
+    if (!this.count || !Number.isFinite(time)) return null;
+    const step = this.barStepMs();
+    const first = this.times[0];
+    const last = this.times[this.count - 1];
+    if (time < first) return (time - first) / step;
+    if (time > last) return this.count - 1 + (time - last) / step;
+    let lo = 0;
+    let hi = this.count - 1;
+    let index = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.times[mid] <= time) {
+        index = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const next = Math.min(this.count - 1, index + 1);
+    const span = this.times[next] - this.times[index];
+    return index + (span > 0 ? clamp((time - this.times[index]) / span, 0, 1) : 0);
+  }
+
+  /**
+   * Bar index a drawing anchor should be painted at. The timestamp is the
+   * source of truth: the stored index is only a cache for the data set that
+   * was loaded when it was last written, so painting looks the time up on
+   * every frame instead of trusting a number that the candles can invalidate.
+   */
+  anchorIndex(point) {
+    if (!point) return 0;
+    if (Number.isFinite(point.time)) {
+      const index = this.indexForTime(point.time);
+      if (index !== null) return index;
+    }
+    return Number.isFinite(point.index) ? point.index : 0;
+  }
+
+  /** Timestamp of a bar index, extrapolated when the index is off the data. */
+  timeAt(index) {
+    if (!this.count || !Number.isFinite(index)) return null;
+    const step = this.barStepMs();
+    if (index <= 0) return this.times[0] + index * step;
+    if (index >= this.count - 1) {
+      return this.times[this.count - 1] + (index - (this.count - 1)) * step;
+    }
+    const base = Math.floor(index);
+    const frac = index - base;
+    return this.times[base] + (this.times[base + 1] - this.times[base]) * frac;
+  }
+
+  /**
+   * Re-attach every drawing to the bars it was created on. Positions and
+   * drawings are stored with a timestamp per anchor, so loading a new range,
+   * switching timeframe or streaming fresh candles can never push a position
+   * onto a different candle.
+   */
+  syncDrawingAnchors() {
+    if (!this.count) return;
+    for (const drawing of this.drawings) {
+      if (!drawing || !drawing.p1) continue;
+      for (const point of [drawing.p1, drawing.p2]) {
+        if (!point || typeof point !== 'object') continue;
+        if (Number.isFinite(point.time)) {
+          const index = this.indexForTime(point.time);
+          if (index !== null) point.index = index;
+        } else if (Number.isFinite(point.index) && point.index >= 0 && point.index < this.count) {
+          // Older workspaces stored only a bar index. Adopt the candle it sits
+          // on the first time it is opened, so it survives the next switch.
+          point.time = this.times[Math.round(point.index)];
+        }
+      }
+      if (!POSITION_TYPES.has(drawing.type)) continue;
+      const levels = this.positionLevels(drawing);
+      if (!levels) continue;
+      if (!drawing.p2) {
+        drawing.p2 = {
+          index: drawing.p1.index + POSITION_BARS,
+          time: this.timeAt(drawing.p1.index + POSITION_BARS),
+          price: levels.stop,
+        };
+      } else if (!Number.isFinite(drawing.p2.time)) {
+        drawing.p2.time = this.timeAt(
+          Number.isFinite(drawing.p2.index) ? drawing.p2.index : drawing.p1.index + POSITION_BARS,
+        );
+      }
+      // A trade shorter than one bar of the current timeframe still needs a
+      // visible right edge to grab.
+      if (!(drawing.p2.index > drawing.p1.index)) drawing.p2.index = drawing.p1.index + 1;
+    }
   }
 
   hitTestDrawing(x, y) {
@@ -2018,10 +2218,10 @@ export class Chart {
     if (!geom || !this.drawings.length) return null;
     for (let i = this.drawings.length - 1; i >= 0; i--) {
       const drawing = this.drawings[i];
-      const x1 = geom.xOf(drawing.p1.index);
+      const x1 = geom.xOf(this.anchorIndex(drawing.p1));
       const y1 = geom.toY(drawing.p1.price);
       const point = drawing.p2 || drawing.p1;
-      const x2 = geom.xOf(point.index);
+      const x2 = geom.xOf(this.anchorIndex(point));
       const y2 = geom.toY(point.price);
       if (drawing.type === 'hline') {
         if (Math.abs(y - y1) <= 5) return drawing;
@@ -2084,10 +2284,10 @@ export class Chart {
       // Keep the default projection inside the visible plot when the trade is
       // placed on the newest candle, so its right edge is there to grab instead
       // of sitting off-screen behind the price axis.
-      const start = drawing.p1.index;
+      const start = this.anchorIndex(drawing.p1);
       const viewEnd = geom ? geom.offset + geom.count - 1 : start + POSITION_BARS;
       const end = clamp(Math.min(start + POSITION_BARS, viewEnd - 1), start + 2, start + POSITION_BARS);
-      drawing.p2 = { index: end, price: stop };
+      drawing.p2 = { index: end, time: this.timeAt(end), price: stop };
       drawing.settings = { ...POSITION_DEFAULTS, ...(drawing.settings || {}) };
     }
     this.drawings.push(drawing);
@@ -2122,19 +2322,78 @@ export class Chart {
 
   /** Pixel span of a position box: the entry bar to its draggable right edge. */
   positionBounds(drawing, geom) {
-    const startIndex = drawing.p1.index;
-    const rawEnd = drawing.p2 && Number.isFinite(drawing.p2.index) ? drawing.p2.index : startIndex + POSITION_BARS;
-    const endIndex = rawEnd > startIndex ? rawEnd : startIndex + POSITION_BARS;
+    const startIndex = this.anchorIndex(drawing.p1);
+    const rawEnd = drawing.p2 ? this.anchorIndex(drawing.p2) : startIndex + POSITION_BARS;
+    const endIndex = rawEnd > startIndex ? rawEnd : startIndex + 1;
+    const left = geom.xOf(startIndex);
+    const right = geom.xOf(endIndex);
     return {
       startIndex,
       endIndex,
-      left: geom.xOf(startIndex),
-      right: geom.xOf(endIndex),
+      left,
+      // A trade shorter than one bar of the current timeframe still has to be
+      // visible and draggable instead of collapsing to a zero-width line.
+      right: Math.max(right, left + 8),
     };
   }
 
   positionSettings(drawing) {
     return { ...POSITION_DEFAULTS, ...(drawing?.settings || {}) };
+  }
+
+  /**
+   * First bar inside the trade's span where price reached the target or the
+   * stop, the way the TradingView position tool reports a result. If one bar
+   * touches both levels the stop is assumed to have filled first, because the
+   * intra-bar order is unknowable and the conservative reading is safer.
+   */
+  positionOutcome(drawing, levels = this.positionLevels(drawing)) {
+    if (!levels || !this.count) return null;
+    const startIndex = this.anchorIndex(drawing.p1);
+    const endIndex = drawing.p2 ? this.anchorIndex(drawing.p2) : startIndex + POSITION_BARS;
+    const startBar = Math.floor(startIndex);
+    const endBar = Math.floor(endIndex);
+    // The entry bar itself traded before the order existed, so detection starts
+    // on the next bar. The entry bar is only judged when the trade's whole life
+    // fits inside it (a short trade on 1D/1W), where there is no next bar.
+    let from;
+    let to;
+    if (endBar === startBar && startBar >= 0 && startBar < this.count) {
+      from = startBar;
+      to = startBar;
+    } else {
+      from = Math.max(0, startBar + 1);
+      to = Math.min(this.count - 1, endBar);
+      if (to < from) return null;
+    }
+    const long = drawing.type === 'longpos';
+    const key = `${from}|${to}|${this.count}|${levels.entry}|${levels.stop}|${levels.target}|${this.high[to]}|${this.low[to]}`;
+    const cached = this.outcomeCache.get(drawing);
+    if (cached && cached.key === key) return cached.outcome;
+    let outcome = null;
+    for (let i = from; i <= to; i++) {
+      if (long) {
+        if (this.low[i] <= levels.stop) {
+          outcome = { hit: 'stop', index: i, price: levels.stop };
+          break;
+        }
+        if (this.high[i] >= levels.target) {
+          outcome = { hit: 'target', index: i, price: levels.target };
+          break;
+        }
+      } else {
+        if (this.high[i] >= levels.stop) {
+          outcome = { hit: 'stop', index: i, price: levels.stop };
+          break;
+        }
+        if (this.low[i] <= levels.target) {
+          outcome = { hit: 'target', index: i, price: levels.target };
+          break;
+        }
+      }
+    }
+    this.outcomeCache.set(drawing, { key, outcome });
+    return outcome;
   }
 
   positionMetrics(drawing) {
@@ -2149,7 +2408,8 @@ export class Chart {
     const pnlAt = (price) => (long ? price - levels.entry : levels.entry - price) * qty;
     const rr = risk > 0 ? Math.abs(levels.target - levels.entry) / risk : 0;
     const mark = Number.isFinite(this.lastPrice) ? this.lastPrice : levels.entry;
-    return { levels, settings, long, qty, rr, pnlAt, pnl: pnlAt(mark), riskMoney };
+    const outcome = this.positionOutcome(drawing, levels);
+    return { levels, settings, long, qty, rr, pnlAt, pnl: pnlAt(mark), riskMoney, outcome };
   }
 
   /** Defaults for the Fixed Range Volume Profile settings dialog. */
@@ -2232,7 +2492,13 @@ export class Chart {
       }
       drawing.levels = next;
       drawing.p1 = { ...drawing.p1, price: next.entry };
-      drawing.p2 = { ...(drawing.p2 || drawing.p1), price: next.stop };
+      drawing.p2 = {
+        ...(drawing.p2 || drawing.p1),
+        price: next.stop,
+      };
+      if (!Number.isFinite(drawing.p2.time)) {
+        drawing.p2.time = this.timeAt(this.anchorIndex(drawing.p1) + POSITION_BARS);
+      }
     }
     this.emitDrawings();
     this.invalidate();
@@ -2258,16 +2524,18 @@ export class Chart {
     // its body slides the whole profile, with the price span re-derived.
     if (drawing.type === 'frvp') {
       const other = drawing.p2 || drawing.p1;
-      const left = geom.xOf(Math.min(drawing.p1.index, other.index));
-      const right = geom.xOf(Math.max(drawing.p1.index, other.index));
+      const start = this.anchorIndex(drawing.p1);
+      const finish = this.anchorIndex(other);
+      const left = geom.xOf(Math.min(start, finish));
+      const right = geom.xOf(Math.max(start, finish));
       if (point.x < left - 9 || point.x > right + 9) return null;
       return {
         drawingId: drawing.id,
         handle: point.x <= left + 7 ? 'left' : point.x >= right - 7 ? 'right' : 'body',
         originX: point.x,
         originY: point.y,
-        originIndex: Math.min(drawing.p1.index, other.index),
-        originEnd: Math.max(drawing.p1.index, other.index),
+        originIndex: Math.min(start, finish),
+        originEnd: Math.max(start, finish),
         origin: null,
         moved: false,
       };
@@ -2338,7 +2606,7 @@ export class Chart {
       handle,
       originX: point.x,
       originY: point.y,
-      originIndex: drawing.p1.index,
+      originIndex: this.anchorIndex(drawing.p1),
       originEnd: span.endIndex,
       origin: { ...levels },
       moved: false,
@@ -2370,8 +2638,8 @@ export class Chart {
       }
       start = clamp(start, 0, this.count - 1);
       end = clamp(end, start + minBars, this.count - 1);
-      drawing.p1 = { ...drawing.p1, index: start };
-      drawing.p2 = { ...(drawing.p2 || drawing.p1), index: end };
+      drawing.p1 = { ...drawing.p1, index: start, time: this.timeAt(start) };
+      drawing.p2 = { ...(drawing.p2 || drawing.p1), index: end, time: this.timeAt(end) };
       this.invalidate();
       return;
     }
@@ -2451,7 +2719,7 @@ export class Chart {
     // entry bar, and the right grip stretches or shrinks the projection.
     const minBars = 1;
     const bars = dx / Math.max(0.0001, geom.barWidth);
-    let startIndex = drag.originIndex ?? drawing.p1.index;
+    let startIndex = drag.originIndex ?? this.anchorIndex(drawing.p1);
     let endIndex = drag.originEnd ?? startIndex + POSITION_BARS;
     if (drag.handle === 'body') {
       startIndex += bars;
@@ -2464,8 +2732,8 @@ export class Chart {
     const index = clamp(startIndex, -20, this.count + 60);
     const end = clamp(endIndex, index + minBars, this.count + 120);
     drawing.levels = next;
-    drawing.p1 = { ...drawing.p1, index, price: next.entry };
-    drawing.p2 = { ...(drawing.p2 || drawing.p1), index: end, price: next.stop };
+    drawing.p1 = { ...drawing.p1, index, time: this.timeAt(index), price: next.entry };
+    drawing.p2 = { ...(drawing.p2 || drawing.p1), index: end, time: this.timeAt(end), price: next.stop };
     this.invalidate();
   }
 

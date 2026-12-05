@@ -42,15 +42,34 @@ def http_get_json(url, params=None, timeout=7):
     return response.json()
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
+# The workspace endpoint accepts at most 512 KB of JSON; cap the raw body too
+# so a large request is rejected before it is parsed.
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_DIR / "data"
 DATA_DIR.mkdir(exist_ok=True)
 
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; base-uri 'none'; object-src 'none'; "
+    "frame-ancestors 'none'; form-action 'self'; "
+    "img-src 'self' data: blob:; style-src 'self'; script-src 'self'; "
+    "connect-src 'self'; font-src 'self'; manifest-src 'self'"
+)
+
 
 @app.after_request
-def add_cache_headers(response):
+def add_security_headers(response):
+    # The Rust edge sets these too; doing it here keeps direct `python app.py`
+    # development on the same footing instead of silently serving a weaker app.
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = (
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    )
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
     if request.path.startswith("/static/"):
         response.headers["Cache-Control"] = "public, max-age=300"
     elif request.path.startswith("/api/"):
@@ -136,6 +155,10 @@ def load_workspace():
         return legacy
 
 PORT = int(os.environ.get("PYVIEW_DATA_PORT", "5000"))
+# Loopback by default: this service has no authentication, and the Rust edge is
+# the only public listener. Set PYVIEW_HOST=0.0.0.0 only for a deliberate
+# data-service-only deployment.
+HOST = os.environ.get("PYVIEW_HOST", "127.0.0.1")
 INTRADAY_CACHE_TTL = 90
 DAILY_CACHE_TTL = 600
 QUOTE_CACHE_TTL = 5
@@ -2100,4 +2123,4 @@ def warm_cache():
 
 if __name__ == "__main__":
     threading.Thread(target=warm_cache, daemon=True).start()
-    app.run(host="0.0.0.0", port=PORT, threaded=True, debug=False)
+    app.run(host=HOST, port=PORT, threaded=True, debug=False)

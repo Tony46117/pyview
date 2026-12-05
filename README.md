@@ -74,6 +74,12 @@ instead of starting a second copy.
 `python app.py` still works for data-service-only development (on `:5000`
 by default), but the normal entry point is the Rust server.
 
+The data service binds `127.0.0.1` unless `PYVIEW_HOST` says otherwise, so the
+unauthenticated API is not on the LAN by accident; only the Rust edge listens
+publicly. Both servers send `Content-Security-Policy`, `X-Frame-Options: DENY`,
+`nosniff`, a referrer policy and a permissions policy, and the edge strips
+client-supplied credentials and forwarding headers before proxying.
+
 ### Docker
 
 No toolchain needed: the image builds the Rust server and installs the Python
@@ -122,14 +128,11 @@ Brent, natural gas and copper, the main cash indices (DAX, FTSE, Nikkei, ASX,
 Hang Seng, CAC, Stoxx, Russell 2000, VIX) and 15 crypto pairs, all with live
 spot ticks where the feed provides them.
 
-Deriv's synthetic indices (**Boom/Crash, Step, Jump, Range Break, Bull/Bear and
-the Volatility family**, 47 symbols) come from Deriv's public WebSocket API
-(`wss://api.derivws.com/trading/v1/options/ws/public`, keyless) in
-deriv_feed.py. History is requested per timeframe and kept 24/7, a single
-shared socket feeds every watched synthetic, and the same tape drives
-`/api/live`, `/api/quotes` and `/api/stream`, so a synthetic chart behaves like
-any other symbol in the UI. They appear in search under "synthetic" or
-"deriv".
+The symbol picker never depends on the network: `src/instruments.ts` ships the
+same catalog in the bundle, so the popular list, search (including aliases such
+as `btcusd` or `gold`) and the interval toolbar still work while `/api/meta` is
+slow or the data service is restarting. Server search results are merged in
+when they arrive, and the app retries `/api/meta` in the background.
 
 `XAUUSD247` is a separate 24/7 gold symbol. ThinkMarkets does not expose a
 public quote API for it, so it is priced from a keyless continuous XAU/USD spot
@@ -202,6 +205,24 @@ Beyond trend line, horizontal line, rectangle, Fibonacci and measure:
   the entry bar, drag the right grip to change how far the trade projects, and
   drag the target/stop/entry lines to resize the levels. Levels, span and
   settings are saved with the workspace.
+- **Position results** — the tool scans the candles inside the trade and marks
+  the bar that reached the target or the stop: the coloured zones stop there,
+  the remainder is dimmed, a vertical line plus a `TP`/`SL` badge appears at the
+  filled level, and the caption shows the realised result instead of a live
+  PnL. If one candle touches both levels the stop is assumed to have filled
+  first, because the intra-bar order is unknowable. When the whole trade fits
+  inside one bar of a coarser interval (1D/1W), that bar is judged instead of
+  reporting no result.
+- **Positions survive every timeframe** — a position is painted from its stored
+  timestamps on every frame, never from a cached bar number: new candles, more
+  history and interval switches cannot push it onto a different candle. The bar
+  index is just a cache next to the timestamp. A trade shorter than one bar of
+  the current interval still gets a visible, draggable box. Positions are saved
+  once per symbol and shown on every interval; other drawings stay scoped to
+  the interval they were drawn on. Workspaces written by older builds save a
+  position under the interval it was drawn on: it is stamped with that
+  interval's candle time on load and consolidated into the symbol-wide bucket,
+  so its old copies cannot show up twice or jump on other timeframes.
 - **Fixed Range Volume Profile** — drag a time range; volume is binned over the
   prices that range traded (each bar's volume spread across its high-low), with
   a point-of-control line and the value area (VAH/VAL, 70% by default). Select
@@ -253,6 +274,17 @@ Built-in overlay/separate indicators live in `src/indicators.ts`.
 - Custom scripts use the same runtime with `candles`, `ta`, `input`, `plot`,
   `box`, `seg`, `label`, `marker` and `ctx`.
 
+Shape-only studies (Liquidity Pools, Order Blocks, Market Structure, Support &
+Resistance, Trendlines, Equal Highs & Lows, Voids, Premium/Discount, Killzones,
+Divergences) stay loaded when a timeframe simply has no setups: they draw
+nothing instead of failing with "produced no output", so switching interval no
+longer makes a study disappear from the legend. Zones are recomputed from each
+timeframe's bars, as in TradingView; a live liquidity pool now extends to the
+current bar on every interval instead of stopping at its last contact bar.
+Trading Sessions and ICT Killzones are intraday windows: on 1D and higher they
+remain in the list without drawing, because a daily bar cannot show an hour
+window (previously Killzones painted an incorrect Asia-only box there).
+
 ### Calendar (Factory) panel
 
 The calendar never blocks a page load. `/api/factory` answers from the last
@@ -267,6 +299,10 @@ when the payload is older than a minute. Cold open measured 4 ms instead of the
   built-in indicator against the loaded candles in headless Chrome and reports
   plots/boxes/lines/labels/markers, so indicator changes are verified without
   clicking through the UI. All 32 built-ins pass (15 LuxAlgo-labelled).
+
+- Indicator output across 1m/5m/15m/1h/1D/1W/1M (headless `runIndicator`):
+  every built-in returns `ok` on every timeframe, and live liquidity zones
+  reach the newest bar.
 
 - `python3 -m py_compile app.py`
 - `npm run build`

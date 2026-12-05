@@ -1,6 +1,5 @@
-
 https://shorturl.at/Vr6ZX
-make sure the long and short indicators darken according to how its moving within the position and i should be able to edit eevry indicator including the long and short indicator and the staright line indicator should not be dotted rather continuous
+make sure the long and short indicators darken according to how its moving within the position and i should be able to edit eevry indicator including the long and short indicator and the staright line indicator should not be dotted rather continuous
 make sure i can edit the lines indicators too and any indicator i can delete or edit by tapping it inclding fibonachi any indicatoe i should have control over make sure all indicators behaves the same as the original intradingview especially the lux algo ones
 factory should not show 'loading dots' status
 make sure i can edit fixed range volume profile in all aspecs just like in tradingview
